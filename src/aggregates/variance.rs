@@ -36,6 +36,6 @@ impl Aggregator for Variance {
         self.n = n;
     }
     fn finish(self) -> Option<f64> {
-        (self.n > 1.0).then(|| self.squares / (self.n - 1.0))
+       (self.n > 1.0).then_some(self.squares / (self.n - 1.0))
     }
 }
