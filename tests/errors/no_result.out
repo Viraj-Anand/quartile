@@ -1,0 +1,6 @@
+error: `f` promises to return int, but can end without a value
+ --> tests/errors/no_result.qtl:1:4
+  |
+1 | fn f(x: int) -> int {
+  |    ^
+  = help: make the value the last line of the function, or use `return`

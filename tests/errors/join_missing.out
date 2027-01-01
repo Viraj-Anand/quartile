@@ -1,0 +1,6 @@
+error: `age` may be missing on the left
+ --> tests/errors/join_missing.qtl:2:43
+  |
+2 | load "../data/people.csv" |> join ages on age |> show
+  |                                           ^^^
+  = help: remove those rows first with `|> drop missing age`

@@ -1,0 +1,6 @@
+error: `regress` needs a number, but `variant` is str
+ --> tests/errors/stat_text.qtl:1:51
+  |
+1 | load "../data/visitors.csv" |> regress seconds on variant |> show
+  |                                                   ^^^^^^^
+  = help: turn it into yes or no, such as `|> derive is_a = variant == "a"`

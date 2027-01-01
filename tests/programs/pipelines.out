@@ -1,0 +1,95 @@
+name          age  city     height  active  zip
+─────────────────────────────────────────────────
+Ada            36  London      1.7  true    007
+Bora      missing  Izmir      1.82  false   35000
+Chen, Li       29  Taipei  missing  true    100
+Dee "D"        41  Izmir      1.65  true    35000
+Eve            29  Oslo       1.75  false   0150
+
+name      older  tall
+──────────────────────
+Bora         30  true
+Chen, Li     29  false
+Eve          29  true
+
+name     age  city    height   ratio
+────────────────────────────────────
+Eve       29  Oslo      1.75  0.0603
+Ada       36  London     1.7  0.0472
+Dee "D"   41  Izmir     1.65  0.0402
+
+name          age
+─────────────────
+Eve            29
+Chen, Li       29
+Ada            36
+Dee "D"        41
+Bora      missing
+
+name     age
+────────────
+Dee "D"   41
+Ada       36
+
+town    n  named
+───────────────────
+Izmir   2  Bora
+London  1  Ada
+Oslo    1  Eve
+Taipei  1  Chen, Li
+
+city    active  n
+─────────────────
+London  true    1
+Izmir   false   1
+Taipei  true    1
+Izmir   true    1
+Oslo    false   1
+
+    age  n
+──────────
+     36  1
+missing  1
+     29  2
+     41  1
+
+name     city   language
+────────────────────────
+Bora     Izmir  tr
+Bora     Izmir  missing
+Dee "D"  Izmir  tr
+Dee "D"  Izmir  missing
+Eve      Oslo   no
+
+name      city    language
+──────────────────────────
+Ada       London  missing
+Bora      Izmir   tr
+Bora      Izmir   missing
+Chen, Li  Taipei  missing
+Dee "D"   Izmir   tr
+Dee "D"   Izmir   missing
+Eve       Oslo    no
+
+name  age  city  height  active  zip
+────────────────────────────────────
+
+city  n  m
+──────────
+
+n
+─
+0
+
+5 34.75
+3
+a   b    c
+──────────
+3  20  300
+4  30  400
+
+unit price  twice
+─────────────────
+       1.5    3.0
+       2.0    4.0
+

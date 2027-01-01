@@ -1,0 +1,6 @@
+error: `x` cannot be changed
+ --> tests/errors/immutable.qtl:2:1
+  |
+2 | x = 2
+  | ^
+  = help: create it with `let mut x` to allow changes

@@ -1,0 +1,7 @@
+error: `again` works with tables, so it cannot call itself
+ --> tests/errors/table_function_itself.qtl:1:31
+  |
+1 | fn again(t: table) -> table { again(t |> take 1) }
+  |                               ^^^^^^^^^^^^^^^^^^
+  = help: repeat the work with `for` or `while`
+  = note: line 3 calls `again` with a table of a: int

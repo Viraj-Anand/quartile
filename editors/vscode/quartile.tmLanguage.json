@@ -1,0 +1,33 @@
+{
+  "scopeName": "source.quartile",
+  "name": "Quartile",
+  "patterns": [
+    { "match": "#.*$", "name": "comment.line.number-sign.quartile" },
+    {
+      "begin": "\"", "end": "\"|$", "name": "string.quoted.double.quartile",
+      "patterns": [{ "match": "\\\\[nt\"\\\\]", "name": "constant.character.escape.quartile" }]
+    },
+    { "match": "`[^`]*`", "name": "variable.other.quartile" },
+    { "match": "@\\d{4}-\\d{2}-\\d{2}\\b", "name": "constant.other.date.quartile" },
+    { "match": "\\b\\d[\\d_]*(\\.\\d[\\d_]*)?([eE][+-]?\\d+)?\\b", "name": "constant.numeric.quartile" },
+    { "match": "\\b(true|false|missing)\\b", "name": "constant.language.quartile" },
+    {
+      "match": "(\\|>)\\s*(where|derive|select|drop|rename|sort|take|correlate|regress|compare|bars|histogram|plot|group|summarize|compute|join|left_join|show|save)\\b(?:\\s+(missing)\\b)?",
+      "captures": {
+        "1": { "name": "keyword.operator.pipe.quartile" },
+        "2": { "name": "keyword.control.step.quartile" },
+        "3": { "name": "keyword.control.step.quartile" }
+      }
+    },
+    {
+      "match": "\\b(fn)\\s+([\\p{L}_][\\p{L}\\p{N}_]*)",
+      "captures": { "1": { "name": "storage.type.function.quartile" }, "2": { "name": "entity.name.function.quartile" } }
+    },
+    { "match": "\\b(let|mut)\\b", "name": "storage.type.quartile" },
+    { "match": "\\b(if|else|while|for|in|return|break|continue|load|sheet|table|test|assert)\\b", "name": "keyword.control.quartile" },
+    { "match": "\\b(and|or|not|is)\\b", "name": "keyword.operator.word.quartile" },
+    { "match": "(?<=[:>])\\s*(int|float|bool|str|date|table)\\b", "name": "support.type.quartile" },
+    { "match": "[\\p{L}_][\\p{L}\\p{N}_]*(?=\\()", "name": "entity.name.function.call.quartile" },
+    { "match": "\\|>|->|==|!=|<=|>=|\\?\\?|\\.\\.|//|[-+*/%<>=?]", "name": "keyword.operator.quartile" }
+  ]
+}

@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Learn Quartile</title>
+<meta name="description" content="Ten short lessons on Quartile, a language for data. You write and run every script in your browser.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><g fill='%230b7a75'><rect x='1' y='9' width='3' height='6'/><rect x='5' y='6' width='3' height='9'/><rect x='9' y='3' width='3' height='12'/><rect x='13' y='1' width='2' height='14' fill='%23e07a1f'/></g></svg>">
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="learn">
+<header>
+  <h1>Learn Quartile</h1>
+  <p>Ten short lessons. No knowledge of programming is needed.</p>
+  <nav>
+    <a href="./">Playground</a>
+    <a href="https://github.com/yigit-art/quartile/blob/main/docs/guide.md">Guide</a>
+    <a href="https://github.com/yigit-art/quartile">GitHub</a>
+  </nav>
+</header>
+<main>
+  <article>
+    <label class="which">Lesson <select id="lesson"></select></label>
+    <h2 id="title"></h2>
+    <div id="lead"></div>
+    <div class="task"><h3>Your turn</h3><p id="task"></p></div>
+    <p id="help" hidden></p>
+    <div class="buttons">
+      <button id="hint">Hint</button>
+      <button id="answer">Show the answer</button>
+      <span class="space"></span>
+      <button id="back">Back</button>
+      <button id="next">Next lesson</button>
+    </div>
+  </article>
+  <div class="work">
+    <section class="edit">
+      <div class="tabs"><div id="tabs" role="tablist"></div><button id="run" class="main" title="Ctrl+Enter">Run</button></div>
+      <div class="editor">
+        <pre id="paint" aria-hidden="true"></pre>
+        <textarea id="text" aria-label="Editor" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+      </div>
+    </section>
+    <section class="result">
+      <p id="verdict" role="status"></p>
+      <pre id="output" aria-live="polite">Run the script to see what it does.</pre>
+    </section>
+  </div>
+</main>
+<script type="module" src="learn.js"></script>
+</body>
+</html>

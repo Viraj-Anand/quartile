@@ -1,0 +1,34 @@
+let people = load "../data/people.csv"
+people |> show
+
+let limit = 30
+people
+    |> where (age ?? 0) < limit        # the row without an age counts as 0
+    |> derive older = age ?? limit, tall = (height ?? 0.0) > 1.72
+    |> select name, older, tall
+    |> show
+
+people |> drop missing age, height |> derive ratio = height / age |> drop active, zip |> sort -ratio |> show
+people |> sort age, -name |> select name, age |> show
+people |> sort -age |> select name, age |> take 2 |> show
+people |> rename town = city |> group town { n = count(), named = min(name) } |> sort town |> show
+people |> group city, active { n = count() } |> show
+people |> group age { n = count() } |> show
+
+let by_city = table {
+    city = ["Izmir", "Oslo", "Izmir", "Rome"]
+    language = ["tr", "no", missing, "it"]
+}
+people |> select name, city |> join by_city on city |> show
+people |> select name, city |> left_join by_city on city |> show
+
+let none = people |> where name == "nobody"
+none |> show
+none |> group city { n = count(), m = max(name) } |> show
+none |> summarize { n = count() } |> show
+print(people |> compute count(), people |> drop missing age |> compute mean(age + 1))
+print(people |> where active |> compute distinct(city))
+# A derived column can replace one that later steps and other columns use.
+table { a = [1, 2, 3] } |> derive b = a * 10, a = a + 1, c = a * 100 |> where a > 2 |> show
+# Names with spaces.
+table { `unit price` = [1.5, 2] } |> derive twice = `unit price` * 2 |> show

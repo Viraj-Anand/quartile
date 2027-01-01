@@ -1,0 +1,52 @@
+# Functions that take and give whole tables.
+fn clean(sales: table, least: float) -> table {
+    sales
+        |> drop missing price
+        |> where price >= least
+}
+
+fn with_tax(sales: table) -> table {
+    sales |> derive paid = taxed(price)
+}
+
+fn taxed(price: float) -> float { price * 1.2 }
+
+# The columns of the table may differ from call to call.
+fn rows(t: table) -> int { t |> compute count() }
+
+fn top(sales: table, n: int, by_price: bool) -> table {
+    if n < 1 { return sales |> take 0 }
+    if by_price { sales |> sort -price |> take n } else { sales |> take n }
+}
+
+fn regions() -> table {
+    table { city = ["Lima", "Oslo"], region = ["South", "North"] }
+}
+
+fn located(sales: table, places: table) -> table {
+    let known = sales |> join places on city
+    print("known cities:", rows(known), "of", rows(sales))
+    known
+}
+
+let sales = table {
+    city = ["Lima", "Oslo", "Lima", "Kyiv", "Oslo"]
+    price = [5.0, missing, 20.0, 8.5, 12.0]
+}
+
+sales |> clean(6) |> with_tax |> show
+let best = top(clean(sales, 0), 2, true)
+best |> show
+top(best, 0, true) |> show
+sales |> derive x = 1 |> located(regions()) |> group region { n = count() } |> show
+print(rows(sales), rows(regions()), rows(top((sales |> drop missing price), 1, false)))
+
+for n in 1..3 {
+    let some = clean(sales, 0) |> top(n, true)
+    print(n, some |> compute sum(price))
+}
+
+test "clean leaves out cheap and unknown prices" {
+    let t = table { price = [1.0, missing, 3.0] }
+    assert rows(clean(t, 2)) == 1
+}

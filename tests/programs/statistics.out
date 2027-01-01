@@ -1,0 +1,42 @@
+column   seconds   pages  bought
+────────────────────────────────
+seconds      1.0  0.9514  0.0165
+pages     0.9514     1.0  0.0605
+bought    0.0165  0.0605     1.0
+
+term       estimate  std_error      low     high    p_value  r_squared
+──────────────────────────────────────────────────────────────────────
+intercept   23.3565     2.5385  18.2752  28.4378  6.189e-13     0.9052
+pages       11.1315      0.473  10.1847  12.0784  2.327e-31     0.9052
+
+term       estimate      low     high
+─────────────────────────────────────
+intercept   18.9876  13.9519  24.0233
+pages        11.177   10.332  12.0221
+is_b         8.3036   4.1366  12.4706
+
+variant  rows     mean  difference      low     high  p_value
+─────────────────────────────────────────────────────────────
+A          30    73.01     missing  missing  missing  missing
+B          30  79.8233      6.8133  -8.2455  21.8721   0.3688
+
+variant  rows    mean  difference      low     high  p_value
+────────────────────────────────────────────────────────────
+A          23  0.5217     missing  missing  missing  missing
+B          23  0.5652      0.0435  -0.2589   0.3459   0.7733
+
+g  rows  mean  difference      low     high  p_value
+────────────────────────────────────────────────────
+a     1   1.0     missing  missing  missing  missing
+b     1   2.0         1.0  missing  missing  missing
+
+column        x        y
+────────────────────────
+x           1.0  missing
+y       missing  missing
+
+term       estimate  std_error  low  high  p_value  r_squared
+─────────────────────────────────────────────────────────────
+intercept       1.0        0.0  1.0   1.0      0.0        1.0
+x               2.0        0.0  2.0   2.0      0.0        1.0
+

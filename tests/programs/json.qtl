@@ -1,0 +1,8 @@
+# Objects inside objects become columns such as `place.lat`.
+let shops = load "../data/shops.json"
+shops |> show
+shops
+    |> drop missing sales
+    |> derive north = `place.lat` > 0
+    |> select name, north, sales
+    |> show

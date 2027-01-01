@@ -1,0 +1,9 @@
+order,city,product,price,quantity,discount
+1,Istanbul,tea,4.50,10,
+2,Lima,coffee,12.00,2,0.10
+3,Nairobi,coffee,11.50,4,
+4,Istanbul,coffee,12.50,1,0.20
+5,Lima,tea,4.00,6,
+6,Osaka,tea,6.00,3,0.05
+7,Nairobi,tea,3.50,12,0.10
+8,Osaka,coffee,14.00,2,

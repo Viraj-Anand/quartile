@@ -1,0 +1,36 @@
+# Publishes the playground at https://yigit-art.github.io/quartile/
+name: Playground
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.publish.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown && rustup default stable
+      - run: cargo build --release --lib --target wasm32-unknown-unknown
+      - run: node web/test.mjs
+      - run: |
+          mkdir site
+          cp web/*.html web/*.css web/page.js web/learn.js web/colors.js web/lessons.js web/worker.js web/examples.js site
+          cp target/wasm32-unknown-unknown/release/quartile.wasm site
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+      - id: publish
+        uses: actions/deploy-pages@v4

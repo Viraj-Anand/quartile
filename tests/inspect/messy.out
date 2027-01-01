@@ -1,0 +1,24 @@
+tests/inspect/messy.csv: 41 rows, 8 columns
+
+column    type      missing  distinct  lowest      middle      highest
+─────────────────────────────────────────────────────────────────────────
+order_id  int             0        39  1           20          39
+day       date            0        28  2026-01-01  2026-01-11  2026-01-28
+city      str             0         5  Istanbul                istanbul
+price     float           0        40  4.02        9.45        1250.0
+quantity  str             0        10  1                       two
+paid      str             0        39  $1,012                  $1,974
+note      str    27 (65.9%)         3  gift                    unknown
+country   str             0         1  TR                      TR
+
+Worth a look (rows are counted without the header):
+  • 1 row is an exact copy of an earlier one, such as row 13 of row 12.
+  • `order_id` looks like an identifier, but 2 values repeat earlier ones, such as 39 (2 times).
+  • `city` has 1 value with spaces around it, such as "Lima " in row 9; `trim` removes them.
+  • `city` spells the same thing in several ways: "Istanbul" (9), "istanbul" (1).
+  • `price` has 1 value far from the rest, such as 1250.0 in row 18; half of all values are between 6.26 and 12.78.
+  • `quantity` is read as text although 40 of 41 values are numbers; one that is not is "two" in row 24.
+  • `paid` looks like numbers that are written as text, such as "$1,261" in row 1.
+  • `note` is missing in 27 of 41 rows, first in row 1.
+  • `note` has 5 values that may stand for a missing one, such as "unknown" in row 12.
+  • `country` has the same value everywhere: TR.

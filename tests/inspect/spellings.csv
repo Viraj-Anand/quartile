@@ -1,0 +1,8 @@
+id,city,joined,code,empty,amount
+1,Izmir,2026-01-02,007,,5
+2,IZMIR,2026-01-03,12,,5
+3,izmir ,2026-01-04,3,,6
+4,Lima,2026-01-05,4,,6
+5,-,soon,5,,7
+6,"New  York",2026-01-07,6,,7
+7,New York,2026-01-08,7,,8

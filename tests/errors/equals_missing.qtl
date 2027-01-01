@@ -1,0 +1,1 @@
+load "../data/people.csv" |> where age == missing |> show

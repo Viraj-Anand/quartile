@@ -1,0 +1,210 @@
+//! Runs every script in `tests/programs` and `tests/errors`, and `quartile inspect`
+//! on every file in `tests/inspect`, and compares the output with the `.out` file next to it.
+//!
+//! After an intended change, `BLESS=1 cargo test --test golden` rewrites the
+//! `.out` files; look at the difference before committing it.
+use std::path::Path;
+use std::process::Command;
+
+/// `kind` is the ending of the files to run.
+fn check(dir: &str, kind: &str, succeeds: bool, settings: &[(&str, &str)]) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mut wrong = Vec::new();
+    let mut count = 0;
+    for entry in std::fs::read_dir(root.join("tests").join(dir)).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != kind) {
+            continue;
+        }
+        count += 1;
+        let name = path.file_stem().unwrap().to_str().unwrap();
+        let command = match name {
+            _ if kind == "csv" => "inspect",
+            "tests" => "test",
+            _ => "run",
+        };
+        let mut quartile = Command::new(env!("CARGO_BIN_EXE_quartile"));
+        quartile.envs(settings.iter().copied());
+        let out = quartile
+            .current_dir(root)
+            .args([command, &format!("tests/{dir}/{name}.{kind}")])
+            .output()
+            .unwrap();
+        let got = String::from_utf8([out.stdout, out.stderr].concat()).unwrap().replace('\\', "/");
+        let expected = path.with_extension("out");
+        if settings.is_empty() && std::env::var_os("BLESS").is_some() {
+            std::fs::write(&expected, &got).unwrap();
+        }
+        let want = std::fs::read_to_string(&expected)
+            .unwrap_or_default()
+            .replace("\r\n", "\n")
+            .replace('\\', "/");
+        // `tests.qtl` contains a failing test on purpose.
+        let status_is_right =
+            name == "tests" || out.status.code() == Some(if succeeds { 0 } else { 1 });
+        if got != want || !status_is_right {
+            wrong.push(format!(
+                "{} ({}):\n{got}\n--- expected ---\n{want}",
+                path.display(),
+                out.status
+            ));
+        }
+    }
+    assert!(count > 0);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n\n"));
+}
+
+#[test]
+fn programs() {
+    check("programs", "qtl", true, &[]);
+}
+
+#[test]
+fn errors() {
+    check("errors", "qtl", false, &[]);
+}
+
+#[test]
+fn inspect() {
+    check("inspect", "csv", true, &[]);
+}
+
+/// Every Quartile example in the guide for pandas users has to run.
+#[test]
+fn guide_for_pandas_users() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("from-pandas");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(root.join("examples/orders.csv"), dir.join("orders.csv")).unwrap();
+    std::fs::write(dir.join("cities.csv"), "city,country\nLima,PE\nIstanbul,TR\n").unwrap();
+    let guide = std::fs::read_to_string(root.join("docs/from-pandas.md")).unwrap();
+    let guide = guide.replace("\r\n", "\n");
+    let examples: Vec<&str> = guide
+        .split("```quartile\n")
+        .skip(1)
+        .map(|part| part.split("```").next().unwrap())
+        .collect();
+    assert!(examples.len() > 10);
+    for example in examples {
+        let load = "let orders = load \"orders.csv\"\n";
+        let script = if example.contains(load) { "" } else { load }.to_string() + example;
+        std::fs::write(dir.join("example.qtl"), &script).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_quartile"))
+            .args(["run".as_ref(), dir.join("example.qtl").as_os_str()])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{script}\n{}", String::from_utf8_lossy(&out.stderr));
+    }
+}
+
+/// Reading a file in batches of a few rows must not change anything.
+#[test]
+fn in_batches() {
+    for size in ["7", "100"] {
+        check("programs", "qtl", true, &[("QUARTILE_BATCH", size)]);
+        check("errors", "qtl", false, &[("QUARTILE_BATCH", size)]);
+        check("inspect", "csv", true, &[("QUARTILE_BATCH", size)]);
+    }
+}
+
+const INTERPRETED: &[(&str, &str)] = &[("QUARTILE_INTERPRET", "1")];
+
+/// Runs a script in `dir` and returns its output, and whether it succeeded.
+fn run(dir: &Path, script: &str, settings: &[(&str, &str)], arguments: &[&str]) -> (String, bool) {
+    std::fs::write(dir.join("s.qtl"), script).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_quartile"))
+        .current_dir(dir)
+        .args(["run", "s.qtl"])
+        .args(arguments)
+        .envs(settings.iter().copied())
+        .output()
+        .unwrap();
+    (String::from_utf8([out.stdout, out.stderr].concat()).unwrap(), out.status.success())
+}
+
+#[test]
+fn other_formats_keep_everything() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("formats");
+    std::fs::create_dir_all(&dir).unwrap();
+    for ending in ["parquet", "json", "jsonl", "xlsx"] {
+        for file in ["people.csv", "visits.csv"] {
+            std::fs::copy(root.join("tests/data").join(file), dir.join(file)).unwrap();
+            for settings in [&[][..], &[("QUARTILE_BATCH", "50")]] {
+                let shown = run(&dir, &format!("load \"{file}\" |> show"), settings, &[]);
+                let save = format!("load \"{file}\" |> save \"t.{ending}\"");
+                assert_eq!(run(&dir, &save, settings, &[]), (String::new(), true));
+                let show = format!("load \"t.{ending}\" |> show");
+                assert_eq!(run(&dir, &show, settings, &[]), shown);
+                // Reading and writing the same file.
+                let less = format!("load \"t.{ending}\" |> take 2 |> save \"t.{ending}\"");
+                assert_eq!(run(&dir, &less, settings, &[]), (String::new(), true));
+                let count = format!("print(load \"t.{ending}\" |> compute count())");
+                assert_eq!(run(&dir, &count, settings, &[]), ("2\n".into(), true));
+            }
+        }
+        std::fs::write(dir.join(format!("bad.{ending}")), "name,age\nAda,36\n").unwrap();
+        let (output, fine) = run(&dir, &format!("load \"bad.{ending}\" |> show"), &[], &[]);
+        assert!(!fine && output.contains("error: cannot load"), "{output}");
+    }
+    let save = "table { a = [1] } |> save \"sheets.xlsx\"";
+    assert_eq!(run(&dir, save, &[], &[]), (String::new(), true));
+    let sheet = |name: &str| format!("load \"sheets.xlsx\" sheet \"{name}\" |> save \"a.csv\"");
+    assert_eq!(run(&dir, &sheet("Sheet1"), &[], &[]), (String::new(), true));
+    let (output, fine) = run(&dir, &sheet("Sheet2"), &[], &[]);
+    assert!(!fine && output.contains("did you mean \"Sheet1\"?"), "{output}");
+}
+
+#[test]
+fn programs_that_need_no_installation() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("standalone");
+    std::fs::create_dir_all(&dir).unwrap();
+    for file in ["orders.qtl", "orders.csv"] {
+        std::fs::copy(root.join("examples").join(file), dir.join(file)).unwrap();
+    }
+    let quartile = Path::new(env!("CARGO_BIN_EXE_quartile"));
+    let output = |program: &Path, arguments: &[&str]| {
+        let out = Command::new(program).current_dir(&dir).args(arguments).output().unwrap();
+        let text = String::from_utf8([out.stdout, out.stderr].concat()).unwrap();
+        (text.replace("\r\n", "\n"), out.status.success())
+    };
+    let first = dir.join("orders").with_extension(std::env::consts::EXE_EXTENSION);
+    let second = dir.join("again").with_extension(std::env::consts::EXE_EXTENSION);
+    let made = output(quartile, &["build", "orders.qtl"]);
+    assert!(made.1, "{}", made.0);
+    let expected = output(quartile, &["run", "orders.qtl"]);
+    assert!(expected.1);
+    assert_eq!(output(&first, &[]), expected);
+    // A program that was made this way can be the base of another one.
+    let base = first.to_str().unwrap();
+    let made = output(quartile, &["build", "orders.qtl", "--base", base, "--out", "again"]);
+    assert!(made.1, "{}", made.0);
+    assert_eq!(output(&second, &[]), expected);
+    assert_eq!(std::fs::metadata(&first).unwrap().len(), std::fs::metadata(&second).unwrap().len());
+    let (text, fine) = output(quartile, &["build", "orders.qtl", "--base", "orders.csv"]);
+    assert!(!fine && text.contains("is not a copy of Quartile"), "{text}");
+}
+
+#[test]
+fn tables_come_in_and_out_by_option() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("options");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.csv"), "x\n1\n2\n").unwrap();
+    let options = ["--let", "t=a.csv", "--result", "out.csv"];
+    assert_eq!(run(&dir, "t |> where x > 1", &[], &options), (String::new(), true));
+    assert_eq!(std::fs::read_to_string(dir.join("out.csv")).unwrap(), "x\n2\n");
+    let (output, fine) = run(&dir, "t |> show", &[], &["--let", "t=none.csv"]);
+    assert!(!fine && output.contains("there is no file at"), "{output}");
+}
+
+/// The web page interprets scripts, and must agree with compiled code.
+#[test]
+fn programs_interpreted() {
+    check("programs", "qtl", true, INTERPRETED);
+}
+
+#[test]
+fn errors_interpreted() {
+    check("errors", "qtl", false, INTERPRETED);
+}

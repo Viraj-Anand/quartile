@@ -1,0 +1,24 @@
+# Which cities bring in the most money?
+
+fn total(price: float, quantity: int, discount: float) -> float {
+    price * quantity * (1 - discount)
+}
+
+let orders = load "orders.csv"
+
+orders
+    |> derive paid = total(price, quantity, discount ?? 0.0)
+    |> group city {
+        orders = count()
+        revenue = sum(paid)
+        typical = median(paid)
+    }
+    |> sort -revenue
+    |> show
+
+let best = orders |> compute max(price)
+print("highest price:", best)
+
+test "a discount lowers the price" {
+    assert total(10.0, 2, 0.5) == 10.0
+}

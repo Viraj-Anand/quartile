@@ -1,0 +1,1 @@
+table { a = [1, 2] } |> where a > 5 |> summarize { m = mean(a) } |> show

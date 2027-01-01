@@ -1,0 +1,6 @@
+error: `rows` works with whole tables, not inside a step
+ --> tests/errors/table_function_row.qtl:3:17
+  |
+3 | t |> derive n = rows(t) |> show
+  |                 ^^^^^^^
+  = help: call it first, and store the result with `let`

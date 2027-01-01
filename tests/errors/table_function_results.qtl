@@ -1,0 +1,6 @@
+fn some(t: table, short: bool) -> table {
+    if short { return t |> select a }
+    t
+}
+let t = table { a = [1], b = [2] }
+some(t, true) |> show

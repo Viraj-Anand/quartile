@@ -1,0 +1,190 @@
+//! The Quartile language. `run` is the whole way from a script to its output.
+
+pub mod aggregates;
+mod ast;
+mod cells;
+mod chart;
+mod check;
+#[cfg(not(target_arch = "wasm32"))]
+mod codegen;
+mod csv;
+mod date;
+mod diag;
+mod engine;
+#[cfg(not(target_arch = "wasm32"))]
+mod excel;
+mod files;
+pub mod functions;
+mod hints;
+mod host;
+mod inspect;
+mod interpret;
+mod json;
+mod keys;
+// The interpreter does not need everything the compiler does.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+mod ir;
+mod large;
+mod lexer;
+mod parallel;
+mod parser;
+#[cfg(not(target_arch = "wasm32"))]
+mod pq;
+mod runtime;
+mod sort;
+mod stats;
+mod table;
+mod text;
+pub mod types;
+
+use std::path::Path;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Mode {
+    Run,
+    Check,
+    Test,
+}
+
+pub struct Options {
+    pub mode: Mode,
+    /// Show how many rows every step kept.
+    pub trace: bool,
+    /// Run without making machine code.
+    pub interpret: bool,
+    /// Names for tables in files, as if the script started with
+    /// `let name = load "file"`.
+    pub tables: Vec<(String, String)>,
+    /// Where to save the table of a pipeline at the end of the script.
+    pub result: Option<String>,
+}
+
+/// Adds what the options say to a script.
+fn extend(program: &mut ast::Program, options: &Options) {
+    use ast::*;
+    let span = diag::Span::default();
+    let load = |(name, file): &(String, String)| Stmt {
+        kind: StmtKind::Let {
+            name: Name { text: name.clone(), span },
+            mutable: false,
+            value: Expr { kind: ExprKind::Load(file.clone(), None), span },
+        },
+        span,
+    };
+    if let (Some(file), Some(Stmt { kind: StmtKind::Expr(e), .. })) =
+        (&options.result, program.main.last_mut())
+    {
+        let save = Step { kind: StepKind::Save(file.clone()), span: e.span };
+        match &mut e.kind {
+            ExprKind::Pipe(_, steps) => {
+                let last = steps.last().unwrap();
+                if !matches!(
+                    last.kind,
+                    StepKind::Show | StepKind::Save(_) | StepKind::Chart(..) | StepKind::Compute(_)
+                ) {
+                    steps.push(Step { span: last.span, ..save });
+                }
+            }
+            ExprKind::Call(name, _)
+                if program
+                    .funcs
+                    .iter()
+                    .any(|f| f.name.text == name.text && f.ret == Some(Shape::Table)) =>
+            {
+                e.kind = ExprKind::Pipe(Box::new(e.clone()), vec![save]);
+            }
+            _ => {}
+        }
+    }
+    program.main.splice(0..0, options.tables.iter().map(load));
+}
+
+/// Prints what is in a data file and what looks wrong with it. Returns whether it could be read.
+pub fn inspect(file: &Path) -> bool {
+    match files::read(file, None) {
+        Ok(table) => {
+            let table = large::whole(&Arc::new(table));
+            host::print(&inspect::report(&file.display().to_string(), &table))
+        }
+        Err(e) => {
+            host::note(&format!("error: {e}\n"));
+            return false;
+        }
+    }
+    true
+}
+
+/// Checks a script and runs it or its tests. `dir` is where its files are.
+/// Returns whether all went well; errors are already printed.
+pub fn run(file: &str, src: &str, dir: &Path, options: Options) -> bool {
+    let clock = host::Clock::start();
+    let module = match parser::parse(src).and_then(|mut p| {
+        extend(&mut p, &options);
+        check::check(&p, src, dir)
+    }) {
+        Ok(m) => m,
+        Err(e) => {
+            host::note(&e.render(file, src));
+            return false;
+        }
+    };
+    if options.trace {
+        host::note(&format!("loaded the data and checked the script{}\n", clock.text()));
+    }
+    if options.mode == Mode::Check {
+        host::print(&format!("{file} is fine\n"));
+        return true;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    let compiled = (!options.interpret).then(|| {
+        let clock = host::Clock::start();
+        let compiled = codegen::compile(&module);
+        if options.trace {
+            host::note(&format!("compiled to machine code{}\n", clock.text()));
+        }
+        compiled
+    });
+    #[cfg(not(target_arch = "wasm32"))]
+    let kernels = compiled.as_ref().map(|c| c.kernels.clone());
+    #[cfg(target_arch = "wasm32")]
+    let kernels = None;
+
+    let mut engine = engine::Engine {
+        plans: Arc::new(module.plans),
+        kernels,
+        funcs: Arc::new(module.funcs),
+        constants: module.tables,
+        tables: Vec::new(),
+        trace: options.trace,
+        failed_assert: None,
+    };
+    // `test` is the number of a test, or `None` for the script itself.
+    let mut start = |test: Option<usize>| {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(c) = &compiled {
+            test.map_or(c.main, |i| c.tests[i])(&mut engine);
+            return engine.failed_assert.take();
+        }
+        interpret::run(&mut engine, test.map_or(&module.main, |i| &module.tests[i].1));
+        engine.failed_assert.take()
+    };
+    if options.mode == Mode::Run {
+        start(None);
+        return true;
+    }
+    let mut failed = 0;
+    for (i, (name, _)) in module.tests.iter().enumerate() {
+        match start(Some(i)) {
+            None => host::print(&format!("ok    {name}\n")),
+            Some(line) => {
+                failed += 1;
+                let text = src.lines().nth(line - 1).unwrap_or("").trim();
+                host::print(&format!("FAIL  {name}\n      line {line}: {text}\n"));
+            }
+        }
+    }
+    host::print(&format!("{} passed, {failed} failed\n", module.tests.len() - failed));
+    failed == 0
+}

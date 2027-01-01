@@ -1,0 +1,7 @@
+error: there is no column or variable `price`
+ --> tests/errors/table_function_column.qtl:2:20
+  |
+2 |     sales |> where price > 0
+  |                    ^^^^^
+  = help: the columns are name, age
+  = note: line 6 calls `clean` with a table of name: str, age: int

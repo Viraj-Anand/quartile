@@ -1,0 +1,6 @@
+error: this is not a date
+ --> tests/errors/not_a_date.qtl:1:7
+  |
+1 | print(@2026-02-30)
+  |       ^^^^^^^^^^^
+  = help: write year, month and day, such as `@2026-12-31`

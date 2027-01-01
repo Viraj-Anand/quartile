@@ -1,0 +1,1 @@
+load "../data/people.csv" |> derive a = substr(name, 1) |> show

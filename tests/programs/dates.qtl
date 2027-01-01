@@ -1,0 +1,12 @@
+fn nights(from: date, to: date) -> int { to - from }
+
+let visits = load "../data/visits.csv"
+visits |> show
+visits
+    |> derive nights = nights(arrived, left ?? @2026-02-20), month = month_start(arrived)
+    |> group month { visits = count(), nights = sum(nights), first = min(arrived), days = distinct(arrived) }
+    |> sort -month
+    |> show
+visits |> where arrived >= @2026-02-01 |> derive reminder = arrived - 7, day = weekday(arrived) |> show
+print(@2024-02-28 + 1, 0 + (@2026-12-31 - @2026-01-01), @2026-12-31 == to_date("2026-12-31") ?? @2000-01-01)
+table { when = [@2026-05-01, missing, @2026-04-01] } |> sort when |> show

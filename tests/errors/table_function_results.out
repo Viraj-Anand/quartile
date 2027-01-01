@@ -1,0 +1,7 @@
+error: all results of a function must have the same columns
+ --> tests/errors/table_function_results.qtl:3:5
+  |
+3 |     t
+  |     ^
+  = help: this has a: int, b: int; another result has a: int
+  = note: line 6 calls `some` with a table of a: int, b: int

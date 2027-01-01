@@ -1,0 +1,4 @@
+fn total(least: float) -> float {
+    load "orders.csv" |> compute sum(price)
+}
+print(total(3))

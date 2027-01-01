@@ -1,0 +1,6 @@
+error: expected the end of the line, found `f`
+ --> tests/errors/habit_def.qtl:1:5
+  |
+1 | def f(x) { x }
+  |     ^
+  = help: a function starts with `fn`, such as `fn double(x: int) -> int { x * 2 }`

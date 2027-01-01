@@ -1,0 +1,5 @@
+error: this is int, but the other side is date
+ --> tests/errors/date_arithmetic.qtl:1:21
+  |
+1 | print(@2026-02-01 * 2)
+  |                     ^

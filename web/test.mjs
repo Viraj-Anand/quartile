@@ -1,0 +1,66 @@
+// Runs the test scripts of the repository in WebAssembly:
+//   cargo build --release --lib --target wasm32-unknown-unknown && node web/test.mjs
+import { readdirSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { examples } from "./examples.js";
+import { lessons } from "./lessons.js";
+
+const root = join(dirname(fileURLToPath(import.meta.url)), "..");
+const wasm = join(root, "target/wasm32-unknown-unknown/release/quartile.wasm");
+
+// Give worker.js the parts of a browser it uses.
+let answer;
+globalThis.fetch = async () => ({ arrayBuffer: async () => readFileSync(wasm) });
+WebAssembly.compileStreaming = undefined;
+globalThis.postMessage = (message) => answer(message);
+(0, eval)(readFileSync(join(root, "web/worker.js"), "utf8"));
+const run = (job) => new Promise((resolve) => {
+  answer = resolve;
+  globalThis.onmessage({ data: { files: [], tests: false, trace: false, ...job } });
+});
+
+let failed = 0;
+const same = (what, got, want) => {
+  if (got !== want) {
+    failed++;
+    console.log(`${what}:\n${got}\n--- expected ---\n${want}`);
+  }
+};
+
+const data = readdirSync(join(root, "tests/data")).map((f) => [`../data/${f}`, readFileSync(join(root, "tests/data", f))]);
+data.push(["../../examples/orders.csv", readFileSync(join(root, "examples/orders.csv"))]);
+for (const dir of ["programs", "errors"]) {
+  for (const file of readdirSync(join(root, "tests", dir)).filter((f) => f.endsWith(".qtl"))) {
+    const path = `tests/${dir}/${file}`;
+    const { output } = await run({ script: readFileSync(join(root, path), "utf8"), files: data, tests: file === "tests.qtl" });
+    const want = readFileSync(join(root, path.replace(".qtl", ".out")), "utf8").replaceAll(path, "main.qtl").replaceAll(`tests/${dir}/`, "");
+    same(path, output.replaceAll("\\", "/"), want);
+  }
+}
+
+for (const file of readdirSync(join(root, "tests/inspect")).filter((f) => f.endsWith(".csv"))) {
+  const path = `tests/inspect/${file}`;
+  const { output } = await run({ inspect: path, files: [[path, readFileSync(join(root, path))]] });
+  same(path, output, readFileSync(join(root, path.replace(".csv", ".out")), "utf8"));
+}
+
+const shown = [];
+for (const { name, script, files } of examples) shown.push([name, (await run({ script, files: Object.entries(files) })).output]);
+same("the examples that stop with an error", shown.filter(([, o]) => o.includes("error:")).map(([n]) => n).join(), "Catch a missing value,Loops and functions");
+
+for (const { title, script, answer, files } of lessons) {
+  const [first, last] = [await run({ script, files: Object.entries(files) }), await run({ script: answer, files: Object.entries(files) })];
+  same(`the answer to “${title}”`, last.ok ? "works" : last.output, "works");
+  same(`“${title}” is not done from the start`, first.output !== last.output, true);
+}
+
+const deep = "fn f(x: int) -> int { if x == 0 { 0 } else { 1 + f(x - 1) } }\n";
+same("deep calls", (await run({ script: `${deep}print(f(990))` })).output, "990\n");
+const { output } = await run({ script: `${deep}print(f(100000))` });
+same("too deep calls", output.startsWith("error: "), true);
+const save = await run({ script: 'table { a = [1] } |> save "x.csv"' });
+same("saved files", JSON.stringify(save.saved), '[["x.csv","a\\n1\\n"]]');
+
+console.log(failed ? `${failed} failed` : "the web version agrees with the compiled one");
+process.exit(failed ? 1 : 0);

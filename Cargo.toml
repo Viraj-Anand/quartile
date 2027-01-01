@@ -1,0 +1,30 @@
+[package]
+name = "quartile"
+version = "0.6.0"
+edition = "2024"
+rust-version = "1.98"
+repository = "https://github.com/yigit-art/quartile"
+readme = "README.md"
+description = "A compiled programming language for data: it checks your script against your actual data before running it."
+license = "MIT OR Apache-2.0"
+keywords = ["language", "data-science", "compiler", "dataframe", "jit"]
+categories = ["compilers", "science"]
+build = "build.rs"
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+calamine = "0.41"
+cranelift = "0.139.1"
+cranelift-jit = "0.139.1"
+cranelift-module = "0.139.1"
+cranelift-native = "0.139.1"
+parquet = { version = "60.3", default-features = false, features = ["snap", "flate2-rust_backend", "zstd", "lz4", "brotli"] }
+rust_xlsxwriter = "0.108"
+
+[profile.release]
+panic = "abort"
+
+[profile.dev.package."*"]
+opt-level = 1

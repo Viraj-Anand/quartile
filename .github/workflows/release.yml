@@ -1,0 +1,110 @@
+# "Run workflow" on the Actions page releases the version in Cargo.toml: it
+# builds Quartile for every system, publishes the release with its tag, and
+# then installs it from there with the install scripts.
+name: Release
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.read.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: read
+        run: echo "tag=v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: version
+    strategy:
+      matrix:
+        include:
+          # Older Linux runners, so that the result works on older systems too.
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu }
+          - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu }
+          - { os: macos-latest, target: aarch64-apple-darwin }
+          - { os: macos-latest, target: x86_64-apple-darwin }
+          - { os: windows-latest, target: x86_64-pc-windows-msvc }
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --target "$TARGET" && rustup default stable
+      - run: cargo build --release --locked --bin quartile --target "$TARGET"
+      - name: Pack
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "target/$TARGET/release/quartile.exe" .
+            file="quartile-$TARGET.zip"
+            7z a "$file" quartile.exe LICENSE-MIT LICENSE-APACHE README.md
+            sha256sum "$file" > "$file.sha256"
+          else
+            cp "target/$TARGET/release/quartile" .
+            file="quartile-$TARGET.tar.gz"
+            tar -czf "$file" quartile LICENSE-MIT LICENSE-APACHE README.md
+            shasum -a 256 "$file" > "$file.sha256"
+          fi
+          mkdir dist && mv "$file" "$file.sha256" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist
+
+  vscode:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: node test.js && mkdir "$RUNNER_TEMP/dist" && npx --yes @vscode/vsce@3 package -o "$RUNNER_TEMP/dist/quartile-vscode.vsix"
+        working-directory: editors/vscode
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vscode
+          path: ${{ runner.temp }}/dist
+
+  publish:
+    needs: [version, build, vscode]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: gh release create "$TAG" dist/* --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "Quartile ${TAG#v}" --generate-notes
+        env:
+          TAG: ${{ needs.version.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+
+  install:
+    needs: [version, publish]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      QUARTILE_VERSION: ${{ needs.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os != 'Windows'
+        run: |
+          sh install.sh
+          export PATH="$HOME/.quartile/bin:$PATH"
+          cd "$RUNNER_TEMP" && quartile new hello && cd hello && quartile run main.qtl && quartile test main.qtl
+      - if: runner.os == 'Windows'
+        shell: powershell
+        run: |
+          Get-Content -Raw install.ps1 | Invoke-Expression
+          cd $env:RUNNER_TEMP; quartile new hello; cd hello
+          quartile run main.qtl; if ($LASTEXITCODE) { exit 1 }
+          quartile test main.qtl; if ($LASTEXITCODE) { exit 1 }

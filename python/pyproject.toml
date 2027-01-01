@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "quartile"
+version = "0.6.0"
+description = "Run Quartile, a compiled language for data, on pandas and Polars tables"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+requires-python = ">=3.9"
+dependencies = ["pyarrow"]
+
+[project.urls]
+Homepage = "https://github.com/yigit-art/quartile"
+
+[tool.setuptools]
+packages = ["quartile"]

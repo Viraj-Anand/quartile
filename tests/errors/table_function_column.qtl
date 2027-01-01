@@ -1,0 +1,6 @@
+fn clean(sales: table) -> table {
+    sales |> where price > 0
+}
+
+let people = table { name = ["Ada"], age = [36] }
+people |> clean |> show

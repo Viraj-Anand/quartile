@@ -1,0 +1,1 @@
+load "../data/visitors.csv" |> histogram pages to "a.png"

@@ -1,0 +1,6 @@
+error: `by` is not needed here
+ --> tests/errors/habit_group_by.qtl:1:36
+  |
+1 | load "../data/people.csv" |> group by city { n = count() } |> show
+  |                                    ^^
+  = help: write the column right away, such as `group city`

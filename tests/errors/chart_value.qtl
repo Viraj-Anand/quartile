@@ -1,0 +1,1 @@
+let x = load "../data/visitors.csv" |> histogram pages

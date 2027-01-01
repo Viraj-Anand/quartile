@@ -1,0 +1,6 @@
+error: text can only be joined to text
+ --> tests/errors/types.qtl:1:48
+  |
+1 | load "../data/people.csv" |> derive x = name + 1 |> show
+  |                                                ^
+  = help: convert it with `str(1)`

@@ -1,0 +1,1 @@
+load "../data/visitors.csv" |> rename mean = variant |> compare pages by mean |> show

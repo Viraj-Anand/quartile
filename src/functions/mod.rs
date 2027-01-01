@@ -1,0 +1,166 @@
+//! Built-in functions. Each file in this directory adds one; `build.rs` finds
+//! them, and their `example` is run as a test.
+use crate::date;
+use crate::text;
+use crate::types::*;
+
+pub struct Function {
+    pub name: &'static str,
+    pub about: &'static str,
+    /// A Quartile expression, and what printing it gives.
+    pub example: &'static str,
+    pub gives: &'static str,
+    pub code: Code,
+}
+
+impl std::fmt::Debug for Function {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(self.name)
+    }
+}
+
+macro_rules! signatures {
+    ($($name:ident: ($($arg:ident : $arg_rust:ty = $arg_ty:expr),+) -> $ret_rust:ty = $ret_ty:expr;)+) => {
+        /// A plain Rust function, tagged with its signature.
+        pub enum Code {
+            $($name(fn($($arg_rust),+) -> $ret_rust),)+
+        }
+        impl Code {
+            pub fn signature(&self) -> (&'static [Ty], Ty) {
+                match self {
+                    $(Code::$name(_) => (const { &[$($arg_ty),+] }, $ret_ty),)+
+                }
+            }
+            /// Calls the function with values as they are stored in columns.
+            pub fn call(&self, args: &[i64]) -> i64 {
+                match self {
+                    $(Code::$name(f) => {
+                        let [$($arg),+] = args else { unreachable!() };
+                        f($(<$arg_rust as Pass>::from_raw(Word::from_word(*$arg))),+)
+                            .into_raw()
+                            .to_word()
+                    })+
+                }
+            }
+            /// The entry point compiled code calls, and the function it forwards to.
+            // Rust functions are passed as plain addresses and only called from Rust.
+            #[cfg(not(target_arch = "wasm32"))]
+            #[allow(improper_ctypes_definitions)]
+            pub fn address(&self) -> (usize, usize) {
+                match self {
+                    $(Code::$name(f) => {
+                        extern "C" fn enter(
+                            f: fn($($arg_rust),+) -> $ret_rust,
+                            $($arg: <$arg_rust as Pass>::Raw),+
+                        ) -> <$ret_rust as Pass>::Raw {
+                            let call = || f($(<$arg_rust as Pass>::from_raw($arg)),+).into_raw();
+                            if !const { $(<$arg_rust as Pass>::IS_TEXT)||+ } {
+                                return call();
+                            }
+                            let mut args = [0; 3];
+                            let given = [$($arg.to_word()),+];
+                            args[..given.len()].copy_from_slice(&given);
+                            Word::from_word(text::remember(f as usize, args, || call().to_word()))
+                        }
+                        (enter as *const () as usize, *f as *const () as usize)
+                    })+
+                }
+            }
+        }
+    };
+}
+
+signatures! {
+    FloatToFloat: (a: f64 = FLOAT) -> f64 = FLOAT;
+    Float2ToFloat: (a: f64 = FLOAT, b: f64 = FLOAT) -> f64 = FLOAT;
+    FloatIntToFloat: (a: f64 = FLOAT, b: i64 = INT) -> f64 = FLOAT;
+    FloatToInt: (a: f64 = FLOAT) -> i64 = INT;
+    IntToInt: (a: i64 = INT) -> i64 = INT;
+    Int2ToInt: (a: i64 = INT, b: i64 = INT) -> i64 = INT;
+    StrToStr: (a: &'static str = STR) -> String = STR;
+    StrToInt: (a: &'static str = STR) -> i64 = INT;
+    Str2ToBool: (a: &'static str = STR, b: &'static str = STR) -> bool = BOOL;
+    Str3ToStr: (a: &'static str = STR, b: &'static str = STR, c: &'static str = STR) -> String = STR;
+    StrInt2ToStr: (a: &'static str = STR, b: i64 = INT, c: i64 = INT) -> String = STR;
+    StrToMaybeInt: (a: &'static str = STR) -> Option<i64> = Ty { base: Base::Int, maybe: true };
+    StrToMaybeFloat: (a: &'static str = STR) -> Option<f64> = Ty { base: Base::Float, maybe: true };
+    IntToStr: (a: i64 = INT) -> String = STR;
+    FloatToStr: (a: f64 = FLOAT) -> String = STR;
+    DateToInt: (a: Date = DATE) -> i64 = INT;
+    DateToDate: (a: Date = DATE) -> Date = DATE;
+    DateToStr: (a: Date = DATE) -> String = STR;
+    StrToMaybeDate: (a: &'static str = STR) -> Option<Date> = Ty { base: Base::Date, maybe: true };
+    BoolToStr: (a: bool = BOOL) -> String = STR;
+}
+
+/// A date; `parts` gives its year, month and day.
+pub struct Date(pub i64);
+
+impl Date {
+    pub fn parts(&self) -> (i64, i64, i64) {
+        date::parts(self.0)
+    }
+}
+
+/// How a Rust value travels to and from compiled code.
+pub trait Pass {
+    type Raw: Word + Copy;
+    const IS_TEXT: bool = false;
+    fn from_raw(raw: Self::Raw) -> Self;
+    fn into_raw(self) -> Self::Raw;
+}
+
+/// A raw value as the 8 bytes it takes in a column.
+pub trait Word {
+    fn from_word(word: i64) -> Self;
+    fn to_word(self) -> i64;
+}
+impl Word for i64 {
+    fn from_word(word: i64) -> i64 {
+        word
+    }
+    fn to_word(self) -> i64 {
+        self
+    }
+}
+impl Word for f64 {
+    fn from_word(word: i64) -> f64 {
+        f64::from_bits(word as u64)
+    }
+    fn to_word(self) -> i64 {
+        self.to_bits() as i64
+    }
+}
+
+macro_rules! pass {
+    ($t:ty, $raw:ty, $from:expr, $into:expr $(, $text:expr)?) => {
+        impl Pass for $t {
+            type Raw = $raw;
+            $(const IS_TEXT: bool = $text;)?
+            fn from_raw(raw: $raw) -> Self {
+                let f: fn($raw) -> $t = $from;
+                f(raw)
+            }
+            fn into_raw(self) -> $raw {
+                let f: fn($t) -> $raw = $into;
+                f(self)
+            }
+        }
+    };
+}
+
+pass!(f64, f64, |r| r, |v| v);
+pass!(i64, i64, |r| r, |v| v);
+pass!(Date, i64, Date, |v| v.0);
+pass!(Option<Date>, i64, |r| (r != MISSING).then_some(Date(r)), |v| v.map_or(MISSING, |d| d.0));
+pass!(bool, i64, |r| r != 0, |v| v as i64);
+pass!(&'static str, i64, text::get, text::intern, true);
+pass!(String, i64, |r| text::get(r).into(), |v| text::intern(&v));
+pass!(Option<i64>, i64, |r| (r != MISSING).then_some(r), |v| v.unwrap_or(MISSING));
+pass!(Option<f64>, f64, |r| (!r.is_nan()).then_some(r), |v| v.unwrap_or(f64::NAN));
+
+include!(concat!(env!("OUT_DIR"), "/functions.rs"));
+
+pub fn all() -> impl Iterator<Item = &'static Function> {
+    ALL.iter().flat_map(|f| f.iter())
+}

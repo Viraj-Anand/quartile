@@ -1,0 +1,80 @@
+//! Building tables from formats in which every cell has a type of its own.
+use crate::csv;
+use crate::date;
+use crate::table::{Table, float_text};
+use crate::text;
+use crate::types::*;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub enum Cell {
+    Missing,
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Date(i64),
+    /// The number of a text.
+    Text(i64),
+}
+
+impl Cell {
+    pub fn text(s: &str) -> Cell {
+        Cell::Text(text::intern(s))
+    }
+
+    fn base(self) -> Option<Base> {
+        Some(match self {
+            Cell::Missing => return None,
+            Cell::Int(_) => Base::Int,
+            Cell::Float(_) => Base::Float,
+            Cell::Bool(_) => Base::Bool,
+            Cell::Date(_) => Base::Date,
+            Cell::Text(_) => Base::Str,
+        })
+    }
+
+    fn raw(self, base: Base) -> i64 {
+        let float = |v: f64| (v + 0.0).to_bits() as i64;
+        match (self, base) {
+            (Cell::Missing, _) => base.missing(),
+            (Cell::Text(id), Base::Date) => date::parse(text::get(id)).unwrap(),
+            (Cell::Text(id), _) => id,
+            (Cell::Int(v), Base::Float) => float(v as f64),
+            (Cell::Int(v), Base::Str) => text::intern(&v.to_string()),
+            (Cell::Float(v), Base::Str) => text::intern(&float_text(v)),
+            (Cell::Bool(v), Base::Str) => text::intern(&v.to_string()),
+            (Cell::Date(v), Base::Str) => text::intern(&date::text(v)),
+            (Cell::Int(v) | Cell::Date(v), _) => v,
+            (Cell::Float(v), _) => float(v),
+            (Cell::Bool(v), _) => v as i64,
+        }
+    }
+}
+
+/// The type that holds every cell.
+fn common(cells: &[Cell]) -> Base {
+    let base =
+        cells.iter().filter_map(|c| c.base()).reduce(|a, b| csv::common(Some(a), Some(b)).unwrap());
+    let is_date = |c: &Cell| match c {
+        Cell::Text(id) => date::parse(text::get(*id)).is_some(),
+        c => matches!(c, Cell::Missing | Cell::Date(_)),
+    };
+    match base {
+        Some(Base::Str) if cells.iter().all(is_date) => Base::Date,
+        base => base.unwrap_or(Base::Str),
+    }
+}
+
+/// Columns that are all `rows` long.
+pub fn table(columns: Vec<(String, Vec<Cell>)>, rows: usize) -> Table {
+    let (mut schema, mut all) = (Vec::new(), Vec::new());
+    for (name, cells) in columns {
+        let base = common(&cells);
+        let missing = cells.iter().filter(|c| matches!(c, Cell::Missing)).count();
+        let ty = Ty { base, maybe: missing > 0 };
+        schema.push(Field { name, ty, seen: Some((missing, rows)) });
+        all.push(Arc::new(cells.iter().map(|c| c.raw(base)).collect()));
+    }
+    Table { schema: Arc::new(schema), columns: all, rows, large: None }
+}

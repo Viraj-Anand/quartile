@@ -1,0 +1,1 @@
+load "../data/people.csv" |> group by city { n = count() } |> show

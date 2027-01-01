@@ -1,0 +1,6 @@
+error: `age` may be missing here
+ --> tests/errors/chart_missing.qtl:1:35
+  |
+1 | load "../data/people.csv" |> bars age by name
+  |                                   ^^^
+  = help: remove those rows first with `|> drop missing age`

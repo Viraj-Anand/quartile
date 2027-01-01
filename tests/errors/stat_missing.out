@@ -1,0 +1,6 @@
+error: `age` may be missing here
+ --> tests/errors/stat_missing.qtl:1:40
+  |
+1 | load "../data/people.csv" |> correlate age, height |> show
+  |                                        ^^^
+  = help: remove those rows first with `|> drop missing age`

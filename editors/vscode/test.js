@@ -1,0 +1,37 @@
+// Checks the extension without VS Code: `node editors/vscode/test.js`.
+const assert = require("node:assert");
+const { readdirSync, readFileSync } = require("node:fs");
+const path = require("node:path");
+const { parseError } = require("./errors.js");
+
+const root = path.join(__dirname, "../..");
+const read = (...file) => readFileSync(path.join(root, ...file), "utf8").replace(/\r\n/g, "\n");
+
+// Every error that the language can give is put in the right place.
+let count = 0;
+for (const file of readdirSync(path.join(root, "tests/errors")).filter((f) => f.endsWith(".out"))) {
+  const output = read("tests/errors", file);
+  const lines = read("tests/errors", file.replace(".out", ".qtl")).split("\n");
+  const found = parseError(output);
+  assert(found && found.message && found.line < lines.length, file);
+  if (output.includes("-->")) {
+    const shown = output.split("\n").find((l) => /^\d+ \| /.test(l)).replace(/^\d+ \| /, "");
+    assert.equal(lines[found.line], shown, file);
+    assert(found.length >= 1 && found.column + found.length <= [...shown].length + 1, file);
+  }
+  count++;
+}
+assert(count > 20);
+assert.equal(parseError("main.qtl is fine\n"), null);
+
+// The steps are colored, all of them.
+const steps = /const STEPS[^=]*= &\[([^\]]*)\]/.exec(read("src/parser.rs"))[1].match(/\w+/g);
+const grammar = read("editors/vscode/quartile.tmLanguage.json");
+for (const step of steps) assert(new RegExp(`[(|]${step}[|)]`).test(grammar), `${step} is not in the grammar`);
+JSON.parse(grammar);
+JSON.parse(read("editors/vscode/language-configuration.json"));
+
+// The version is that of the language.
+const version = /^version = "(.*)"/m.exec(read("Cargo.toml"))[1];
+assert.equal(require("./package.json").version, version, "the version differs from Cargo.toml");
+console.log(`the extension understands all ${count} errors`);

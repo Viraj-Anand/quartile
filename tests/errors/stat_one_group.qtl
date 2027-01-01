@@ -1,0 +1,1 @@
+load "../data/visitors.csv" |> where variant == "A" |> compare pages by variant |> show

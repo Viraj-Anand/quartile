@@ -1,0 +1,2 @@
+let ages = table { age = [29, 36], group_name = ["a", "b"] }
+load "../data/people.csv" |> join ages on age |> show

@@ -1,0 +1,84 @@
+const { execFile } = require("node:child_process");
+const path = require("node:path");
+const vscode = require("vscode");
+const { parseError } = require("./errors.js");
+
+const INSTALL = "https://github.com/yigit-art/quartile#try-it";
+let problems;
+let warned = false;
+const checks = new Map();
+
+function program(uri) {
+  return vscode.workspace.getConfiguration("quartile", uri).get("path") || "quartile";
+}
+
+async function notFound() {
+  if (warned) return;
+  warned = true;
+  const choice = await vscode.window.showWarningMessage(
+    "The quartile program was not found. Install it, or set its place in quartile.path.",
+    "How to install",
+  );
+  if (choice) vscode.env.openExternal(vscode.Uri.parse(INSTALL));
+}
+
+function check(document) {
+  const { uri } = document;
+  const wanted = vscode.workspace.getConfiguration("quartile", uri).get("checkOnSave");
+  if (document.languageId !== "quartile" || uri.scheme !== "file" || !wanted || !vscode.workspace.isTrusted) return;
+  // A newer check makes an older one pointless.
+  checks.get(uri.fsPath)?.kill();
+  const cwd = path.dirname(uri.fsPath);
+  const job = execFile(program(uri), ["check", uri.fsPath], { cwd }, (error, _, stderr) => {
+    if (checks.get(uri.fsPath) !== job) return;
+    checks.delete(uri.fsPath);
+    if (error?.code === "ENOENT") return void notFound();
+    const found = error && parseError(stderr);
+    if (!found) return void problems.delete(uri);
+    // Columns count characters, but VS Code counts UTF-16 units.
+    const text = found.line < document.lineCount ? document.lineAt(found.line).text : "";
+    const units = (n) => [...text].slice(0, n).join("").length;
+    const range = found.length
+      ? new vscode.Range(found.line, units(found.column), found.line, units(found.column + found.length))
+      : new vscode.Range(found.line, 0, found.line, text.length);
+    const problem = new vscode.Diagnostic(range, found.message);
+    problem.source = "quartile";
+    problems.set(uri, [problem]);
+  });
+  checks.set(uri.fsPath, job);
+}
+
+/** Runs `quartile` as a task, which shows its output in a terminal. */
+async function run(command, uri) {
+  uri ??= vscode.window.activeTextEditor?.document.uri;
+  if (uri?.scheme !== "file") return;
+  if (!vscode.workspace.isTrusted) {
+    return void vscode.window.showWarningMessage("Quartile runs scripts only in a trusted folder.");
+  }
+  const open = vscode.workspace.textDocuments.find((d) => d.uri.toString() === uri.toString());
+  if (open?.isDirty && !(await open.save())) return;
+  const task = new vscode.Task(
+    { type: "quartile", command },
+    vscode.workspace.getWorkspaceFolder(uri) ?? vscode.TaskScope.Workspace,
+    `${command} ${path.basename(uri.fsPath)}`,
+    "quartile",
+    new vscode.ProcessExecution(program(uri), [command, uri.fsPath], { cwd: path.dirname(uri.fsPath) }),
+  );
+  task.presentationOptions = { clear: true, showReuseMessage: false, panel: vscode.TaskPanelKind.Dedicated };
+  await vscode.tasks.executeTask(task);
+}
+
+function activate(context) {
+  problems = vscode.languages.createDiagnosticCollection("quartile");
+  context.subscriptions.push(
+    problems,
+    vscode.workspace.onDidOpenTextDocument(check),
+    vscode.workspace.onDidSaveTextDocument(check),
+    vscode.workspace.onDidCloseTextDocument((d) => problems.delete(d.uri)),
+    ...["run", "test", "inspect"].map((command) =>
+      vscode.commands.registerCommand(`quartile.${command}`, (uri) => run(command, uri))),
+  );
+  vscode.workspace.textDocuments.forEach(check);
+}
+
+module.exports = { activate };

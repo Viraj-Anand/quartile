@@ -1,0 +1,6 @@
+error: unexpected character `&`
+ --> tests/errors/habit_and.qtl:1:43
+  |
+1 | load "../data/people.csv" |> where active && age > 3 |> show
+  |                                           ^
+  = help: write `and`

@@ -1,0 +1,3 @@
+fn rows(t: table) -> int { t |> compute count() }
+let t = table { a = [1] }
+t |> derive n = rows(t) |> show

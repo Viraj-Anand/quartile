@@ -1,0 +1,2 @@
+let t = table { a = [1, 2], b = [1, 0] }
+t |> derive c = a / b |> show

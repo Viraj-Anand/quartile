@@ -1,0 +1,23 @@
+city  price  paid
+─────────────────
+Lima   20.0  24.0
+Kyiv    8.5  10.2
+Oslo   12.0  14.4
+
+city  price
+───────────
+Lima   20.0
+Oslo   12.0
+
+city  price
+───────────
+
+known cities: 4 of 5
+region  n
+─────────
+South   2
+North   2
+
+5 2 1
+1 20.0
+2 32.0

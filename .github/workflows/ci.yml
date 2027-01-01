@@ -1,0 +1,46 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy && rustup default stable
+      - run: cargo fmt --check
+        if: matrix.os == 'ubuntu-latest'
+      - run: cargo clippy --all-targets -- -D warnings
+        if: matrix.os == 'ubuntu-latest'
+      - run: cargo test
+
+  pandas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo build --release
+      - run: pip install pandas numpy scipy statsmodels polars pyarrow openpyxl
+      - run: python bench/compare.py 25
+      - run: python bench/compare_stats.py 25
+      - run: python bench/compare_parquet.py 25
+      - run: python bench/compare_files.py 20
+      - run: python python/test.py
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown && rustup default stable
+      - run: cargo build --release --lib --target wasm32-unknown-unknown
+      - run: node web/test.mjs
+      - run: node editors/vscode/test.js

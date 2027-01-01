@@ -1,0 +1,42 @@
+# recursion, loops, checked arithmetic, branches
+fn fib(n: int) -> int { if n < 2 { n } else { fib(n - 1) + fib(n - 2) } }
+fn even(n: int) -> bool { if n == 0 { true } else { odd(n - 1) } }
+fn odd(n: int) -> bool { if n == 0 { false } else { even(n - 1) } }
+fn first_square_above(limit: int) -> int {
+    let mut i = 0
+    while true {
+        if i * i > limit { return i * i }
+        i = i + 1
+    }
+    0
+}
+fn sign(x: float) -> str {
+    if x < 0 { return "minus" }
+    else if x > 0 { return "plus" }
+    "zero"
+}
+fn hello(name: str) { print("hello", name) }
+fn half(x: int?) -> float? { if x is missing { missing } else { (x ?? 0) / 2 } }
+
+print(fib(20), even(10), odd(10), first_square_above(50))
+print(sign(-2), sign(0), sign(0.1))
+hello("café")
+print(half(3), half(missing), half(missing) ?? 9)
+print(7 // 2, -7 // 2, 7 // -2, -7 // -2)
+print(7 % 3, -7 % 3, 7 % -3, -7 % -3, -7.5 % 2)
+print(7 / 2, 1 + 2.5, 2 * 3 - 4, -(2 + 3), 1_000_000)
+print(1 < 2 and not 2 < 1 or false, "a" + "b" == "ab", "b" > "a", 1 != 1.0)
+print(0.1 + 0.2, 1e300 * 10, 1.5e-9, 100000000000000000000.0)
+let mut total = 0
+for i in 0..10 {
+    if i == 3 { continue }
+    if i == 6 { break }
+    total = total + i
+}
+print(total)
+let side = if total > 5 { "big" } else { "small" }
+print(side, "tab\tquote\" slash\\")
+print()
+print(true and
+    false, max2(1,
+    2))

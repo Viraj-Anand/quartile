@@ -1,0 +1,6 @@
+name,age,city,height,active,zip
+Ada,36,London,1.70,true,007
+Bora,,Izmir,1.82,false,35000
+"Chen, Li",29,Taipei,,true,100
+"Dee ""D""",41,Izmir,1.65,true,35000
+Eve,29,Oslo,1.75,false,0150

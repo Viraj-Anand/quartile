@@ -1,0 +1,9 @@
+test "tables in tests" {
+    let t = table { x = [1, 2, 3] }
+    assert (t |> compute sum(x)) == 6
+}
+test "this one fails" {
+    let t = table { x = [1.0, 2.0] }
+    assert (t |> compute mean(x)) == 2.0
+    assert true
+}

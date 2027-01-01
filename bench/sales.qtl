@@ -1,0 +1,20 @@
+fn net(price: float, quantity: int, discount: float) -> float {
+    let gross = price * quantity
+    if gross > 1000 { gross * (1 - discount) * 0.98 } else { gross * (1 - discount) }
+}
+
+let sales = load "data/sales.csv"
+
+sales
+    |> where quantity > 2 and price < 450
+    |> derive paid = net(price, quantity, discount)
+    |> where paid > 50
+    |> group country { n = count(), revenue = sum(paid), average = mean(paid), top = max(paid) }
+    |> sort -revenue
+    |> save "data/quartile_country.csv"
+
+sales
+    |> group customer { spent = sum(price), orders = count() }
+    |> sort -spent, customer
+    |> take 100
+    |> save "data/quartile_customer.csv"

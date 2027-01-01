@@ -1,0 +1,6 @@
+error: there is no column or variable `null`
+ --> tests/errors/habit_null.qtl:1:43
+  |
+1 | load "../data/people.csv" |> where age == null |> show
+  |                                           ^^^^
+  = help: a value that is not there is called `missing`

@@ -1,0 +1,84 @@
+# Contributing to Quartile
+
+Thank you for looking. Small changes are very welcome, and you do not need to know compilers to make one.
+
+## Add a function (one file)
+
+Create `src/functions/reverse.rs`:
+
+```rust
+use super::{Code, Function};
+
+pub const FUNCTIONS: &[Function] = &[Function {
+    name: "reverse",
+    about: "Turns a text around.",
+    example: "reverse(\"abc\")",
+    gives: "cba",
+    code: Code::StrToStr(|s| s.chars().rev().collect()),
+}];
+```
+
+That is all. The build finds the file, the compiler gets the function, `quartile functions` lists it, and
+`cargo test` checks that the example gives the result you wrote. `Code` in `src/functions/mod.rs` has a
+variant for each signature; to add a signature, add one line there.
+
+## Add an aggregate (one file)
+
+Copy `src/aggregates/mean.rs`. An aggregator has a state, `add` for one value, `merge` for the states
+of two cores, and `finish`. `example` and `gives` are its test, too.
+
+## Things waiting for someone
+
+Functions: `ends_with`, `repeat`, `sin`, `cos`, `tan`, `log2`, `clamp`, `sign`, `is_digit`, `title`,
+`pad_left`, and `year`, `month` and `day` of a date.
+
+Aggregates: `variance`, `product`, `first`, `last`, `mode`, `quantile`, `range`, `skewness`.
+
+Other small things:
+
+- a file with `;` between its cells
+- a better error message: find one that confused you, and make it say what to do
+- a script in `examples/` that answers a real question with open data
+- a translation of the README
+
+Larger things, best discussed in an issue first: times of day, more kinds of charts,
+pivot tables, rolling windows, extensions for other editors, faster CSV reading.
+
+## Working on the code
+
+```sh
+cargo run -- run examples/orders.qtl
+cargo test
+cargo fmt && cargo clippy --all-targets
+```
+
+| | |
+|---|---|
+| `lexer.rs`, `parser.rs`, `ast.rs` | text to syntax tree |
+| `check.rs` | names, types, missing values; splits pipelines into kernels |
+| `ir.rs` | the typed program that comes out |
+| `codegen.rs` | machine code, with [Cranelift](https://cranelift.dev) |
+| `interpret.rs` | runs the same program without machine code, for the web page |
+| `engine.rs` | runs kernels on all cores; sort, group and join |
+| `large.rs` | runs the first steps on files that do not fit into memory |
+| `chart.rs` | `bars`, `histogram` and `plot` |
+| `stats.rs` | `correlate`, `regress` and `compare` |
+| `inspect.rs`, `hints.rs` | `quartile inspect`; help for habits from other languages |
+| `host.rs` | the terminal and files, or the web page |
+| `editors/vscode/` | the VS Code extension; `node editors/vscode/test.js` checks it |
+| `python/` | the Python package; `python python/test.py` checks it |
+| `files.rs`, `csv.rs`, `pq.rs`, `table.rs`, `text.rs` | files, columns, and the text table |
+
+To test a change to the language, add a script to `tests/programs`, or to `tests/errors` if it should
+fail, and run `BLESS=1 cargo test --test golden`. That writes the output to a `.out` file; read it
+before you commit it. `python bench/compare.py` checks results against pandas on random tables.
+
+The tests run every script twice, compiled and interpreted, so a change to `codegen.rs` usually needs the same
+change in `interpret.rs`. To work on the [playground](https://yigit-art.github.io/quartile/) in `web/`:
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --release --lib --target wasm32-unknown-unknown && node web/test.mjs
+```
+
+Keep a pull request to one thing. By contributing, you agree to license your work under MIT and Apache-2.0.

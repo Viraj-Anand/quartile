@@ -1,0 +1,63 @@
+{
+  "name": "quartile",
+  "displayName": "Quartile",
+  "description": "Colors, error messages and a run button for Quartile, a compiled language for data",
+  "version": "0.6.0",
+  "publisher": "quartile",
+  "license": "MIT OR Apache-2.0",
+  "repository": { "type": "git", "url": "https://github.com/yigit-art/quartile", "directory": "editors/vscode" },
+  "engines": { "vscode": "^1.75.0" },
+  "categories": ["Programming Languages", "Data Science"],
+  "main": "./extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Scripts are colored, but not checked or run.",
+      "restrictedConfigurations": ["quartile.path"]
+    },
+    "virtualWorkspaces": { "supported": "limited", "description": "Scripts are colored, but not checked or run." }
+  },
+  "contributes": {
+    "languages": [
+      { "id": "quartile", "aliases": ["Quartile"], "extensions": [".qtl"], "configuration": "./language-configuration.json" }
+    ],
+    "grammars": [
+      { "language": "quartile", "scopeName": "source.quartile", "path": "./quartile.tmLanguage.json" }
+    ],
+    "commands": [
+      { "command": "quartile.run", "title": "Run Script", "category": "Quartile", "icon": "$(play)" },
+      { "command": "quartile.test", "title": "Run Tests", "category": "Quartile" },
+      { "command": "quartile.inspect", "title": "Inspect Data", "category": "Quartile" }
+    ],
+    "menus": {
+      "editor/title/run": [
+        { "command": "quartile.run", "when": "resourceLangId == quartile" },
+        { "command": "quartile.test", "when": "resourceLangId == quartile" }
+      ],
+      "explorer/context": [
+        { "command": "quartile.inspect", "when": "resourceExtname =~ /^\\.(csv|tsv)$/i" }
+      ],
+      "commandPalette": [
+        { "command": "quartile.run", "when": "editorLangId == quartile" },
+        { "command": "quartile.test", "when": "editorLangId == quartile" },
+        { "command": "quartile.inspect", "when": "false" }
+      ]
+    },
+    "configuration": {
+      "title": "Quartile",
+      "properties": {
+        "quartile.path": {
+          "type": "string",
+          "default": "quartile",
+          "scope": "machine-overridable",
+          "description": "The quartile program, if it is not on the PATH."
+        },
+        "quartile.checkOnSave": {
+          "type": "boolean",
+          "default": true,
+          "description": "Check a script against its data when it is opened or saved. Turn this off if the data takes long to read."
+        }
+      }
+    }
+  }
+}

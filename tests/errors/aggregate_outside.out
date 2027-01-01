@@ -1,0 +1,6 @@
+error: `mean` summarizes many rows, so it cannot be used here
+ --> tests/errors/aggregate_outside.qtl:1:41
+  |
+1 | load "../data/people.csv" |> derive m = mean(zip) |> show
+  |                                         ^^^^^^^^^
+  = help: use it in `group`, `summarize` or `compute`, such as `|> compute mean(...)`

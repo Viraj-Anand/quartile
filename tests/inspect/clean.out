@@ -1,0 +1,9 @@
+tests/inspect/clean.csv: 3 rows, 3 columns
+
+column  type   missing  distinct  lowest      middle      highest
+────────────────────────────────────────────────────────────────────
+name    str          0         3  Ada                     Chen
+joined  date         0         3  2026-01-02  2026-02-03  2026-03-04
+score   float        0         3  1.5         2.5         4.0
+
+Nothing stands out.

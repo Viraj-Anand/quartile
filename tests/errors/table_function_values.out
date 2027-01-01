@@ -1,0 +1,6 @@
+error: `total` works on values, not on tables
+ --> tests/errors/table_function_values.qtl:2:5
+  |
+2 |     load "orders.csv" |> compute sum(price)
+  |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  = help: give it a parameter such as `orders: table`, or let it return `table`

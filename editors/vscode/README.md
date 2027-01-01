@@ -1,0 +1,16 @@
+# Quartile for VS Code
+
+For scripts in [Quartile](https://github.com/yigit-art/quartile), a compiled language for data that checks your
+script against your real data before running it.
+
+- Colors for `.qtl` files.
+- Errors are underlined when you open or save a script, with the help that comes with them. Quartile checks the
+  script against its data, so this also finds misspelled columns and missing values.
+- A run button, and **Quartile: Run Tests** in the command palette.
+- Right-click a CSV file and choose **Quartile: Inspect Data** to see what looks wrong in it.
+
+To install the extension, download `quartile-vscode.vsix` from the
+[latest release](https://github.com/yigit-art/quartile/releases/latest), and choose **Install from VSIX...** in the menu of
+the Extensions view.
+
+[Install Quartile](https://github.com/yigit-art/quartile#try-it), too. If it is not on your PATH, set `quartile.path`.

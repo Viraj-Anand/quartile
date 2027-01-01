@@ -1,0 +1,1 @@
+load "../data/people.csv" |> derive m = mean(zip) |> show

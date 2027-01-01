@@ -1,0 +1,710 @@
+use crate::ast::*;
+use crate::chart::Chart;
+use crate::diag::{Error, Result, Span, closest, err, err_help};
+use crate::hints;
+use crate::lexer::{Tok, lex};
+use crate::stats::Stat;
+use crate::types::*;
+
+const RESERVED: &[&str] = &[
+    "let", "mut", "fn", "if", "else", "while", "for", "in", "return", "break", "continue", "true",
+    "false", "missing", "and", "or", "not", "is", "load", "table", "test", "assert",
+];
+
+const STEPS: &[&str] = &[
+    "where",
+    "derive",
+    "select",
+    "drop",
+    "rename",
+    "sort",
+    "take",
+    "correlate",
+    "regress",
+    "compare",
+    "bars",
+    "histogram",
+    "plot",
+    "group",
+    "summarize",
+    "compute",
+    "join",
+    "left_join",
+    "show",
+    "save",
+];
+
+struct Parser {
+    toks: Vec<(Tok, Span)>,
+    pos: usize,
+    /// The names of all functions in the file, which can be steps too.
+    funcs: Vec<String>,
+}
+
+pub fn parse(src: &str) -> Result<Program> {
+    let toks = lex(src)?;
+    let named = |pair: &[(Tok, Span)]| match (&pair[0].0, &pair[1].0) {
+        (Tok::Ident(f), Tok::Ident(name)) if f == "fn" => Some(name.clone()),
+        _ => None,
+    };
+    let funcs = toks.windows(2).filter_map(named).collect();
+    let mut p = Parser { toks, pos: 0, funcs };
+    let mut program = Program::default();
+    loop {
+        p.newlines();
+        if *p.peek() == Tok::Eof {
+            return Ok(program);
+        }
+        if p.word("fn") {
+            program.funcs.push(p.func()?);
+        } else if p.word("test") {
+            let name = p.string("a test name in quotes")?;
+            program.tests.push((name, p.block()?));
+        } else {
+            program.main.push(p.stmt()?);
+        }
+        p.end_of_stmt()?;
+    }
+}
+
+fn describe(tok: &Tok) -> String {
+    match tok {
+        Tok::Int(v) => format!("`{v}`"),
+        Tok::Float(v) => format!("`{v}`"),
+        Tok::Str(_) => "text".into(),
+        Tok::Date(v) => format!("`@{}`", crate::date::text(*v)),
+        Tok::Ident(s) | Tok::Quoted(s) => format!("`{s}`"),
+        Tok::Sym(s) => format!("`{s}`"),
+        Tok::Newline => "the end of the line".into(),
+        Tok::Eof => "the end of the file".into(),
+    }
+}
+
+impl Parser {
+    fn peek(&self) -> &Tok {
+        &self.toks[self.pos].0
+    }
+    fn span(&self) -> Span {
+        self.toks[self.pos].1
+    }
+    fn prev_span(&self) -> Span {
+        self.toks[self.pos.saturating_sub(1)].1
+    }
+    fn next(&mut self) -> Tok {
+        let t = self.peek().clone();
+        if self.pos + 1 < self.toks.len() {
+            self.pos += 1;
+        }
+        t
+    }
+    fn newlines(&mut self) {
+        while *self.peek() == Tok::Newline {
+            self.pos += 1;
+        }
+    }
+    fn is_word(&self, w: &str) -> bool {
+        matches!(self.peek(), Tok::Ident(s) if s == w)
+    }
+    fn word(&mut self, w: &str) -> bool {
+        let hit = self.is_word(w);
+        if hit {
+            self.pos += 1;
+        }
+        hit
+    }
+    fn sym(&mut self, s: &str) -> bool {
+        let hit = matches!(self.peek(), Tok::Sym(t) if *t == s);
+        if hit {
+            self.pos += 1;
+        }
+        hit
+    }
+    /// Takes `s` if it comes next, looking past line ends.
+    fn sym_on_next_line(&mut self, s: &str) -> bool {
+        let back = self.pos;
+        self.newlines();
+        self.sym(s) || {
+            self.pos = back;
+            false
+        }
+    }
+    fn expected<T>(&self, what: &str) -> Result<T> {
+        fn written(t: &Tok) -> Option<&str> {
+            match t {
+                Tok::Ident(s) => Some(s),
+                Tok::Sym(s) => Some(s),
+                Tok::Newline => None,
+                _ => Some(""),
+            }
+        }
+        let before = self.pos.checked_sub(1).and_then(|i| written(&self.toks[i].0));
+        let help = written(self.peek()).and_then(|found| hints::unexpected(before, found));
+        Err(Error {
+            message: format!("expected {what}, found {}", describe(self.peek())),
+            span: self.span(),
+            help: help.map(str::to_string),
+            notes: Vec::new(),
+        })
+    }
+    fn need(&mut self, s: &str) -> Result<()> {
+        if self.sym(s) { Ok(()) } else { self.expected(&format!("`{s}`")) }
+    }
+    fn end_of_stmt(&mut self) -> Result<()> {
+        match self.peek() {
+            Tok::Newline => {
+                self.pos += 1;
+                Ok(())
+            }
+            Tok::Eof | Tok::Sym("}") => Ok(()),
+            _ => self.expected("the end of the line"),
+        }
+    }
+    fn name(&mut self, what: &str) -> Result<Name> {
+        let span = self.span();
+        match self.peek().clone() {
+            Tok::Ident(s) if RESERVED.contains(&s.as_str()) => err_help(
+                span,
+                format!("`{s}` is a word of the language, so it cannot be used as {what}"),
+                format!("if a column has this name, write it in backquotes: `{s}`"),
+            ),
+            Tok::Ident(text) | Tok::Quoted(text) => {
+                self.pos += 1;
+                Ok(Name { text, span })
+            }
+            _ => self.expected(what),
+        }
+    }
+    fn string(&mut self, what: &str) -> Result<String> {
+        match self.peek().clone() {
+            Tok::Str(s) => {
+                self.pos += 1;
+                Ok(s)
+            }
+            _ => self.expected(what),
+        }
+    }
+    fn names(&mut self, what: &str) -> Result<Vec<Name>> {
+        let names = self.list(|p| p.name(what))?;
+        match self.peek() {
+            Tok::Ident(s) if names[0].text == "by" => err_help(
+                names[0].span,
+                "`by` is not needed here",
+                format!("write the column right away, such as `group {s}`"),
+            ),
+            Tok::Ident(_) | Tok::Quoted(_) => {
+                err_help(self.span(), "expected a comma between the names", "write `a, b, c`")
+            }
+            _ => Ok(names),
+        }
+    }
+    /// One or more items separated by commas. A comma may end a line.
+    fn list<T>(&mut self, mut item: impl FnMut(&mut Self) -> Result<T>) -> Result<Vec<T>> {
+        let mut out = vec![item(self)?];
+        while self.sym(",") {
+            self.newlines();
+            out.push(item(self)?);
+        }
+        Ok(out)
+    }
+
+    fn ty(&mut self) -> Result<Ty> {
+        let span = self.span();
+        let name = self.name("a type")?;
+        let ty = match name.text.as_str() {
+            "int" => INT,
+            "float" => FLOAT,
+            "bool" => BOOL,
+            "str" => STR,
+            "date" => DATE,
+            other => {
+                return err_help(
+                    span,
+                    format!("there is no type `{other}`"),
+                    "the types are int, float, bool, str, date and table; add `?` if a value may be missing",
+                );
+            }
+        };
+        Ok(if self.sym("?") { ty.maybe() } else { ty })
+    }
+
+    fn shape(&mut self) -> Result<Shape> {
+        if self.word("table") { Ok(Shape::Table) } else { Ok(Shape::Value(self.ty()?)) }
+    }
+
+    fn func(&mut self) -> Result<Func> {
+        let name = self.name("a function name")?;
+        self.need("(")?;
+        let mut params = Vec::new();
+        while !self.sym(")") {
+            let name = self.name("a parameter name")?;
+            self.need(":")?;
+            params.push((name, self.shape()?));
+            if !self.sym(",") {
+                self.need(")")?;
+                break;
+            }
+        }
+        let ret = if self.sym("->") { Some(self.shape()?) } else { None };
+        Ok(Func { name, params, ret, body: self.block()? })
+    }
+
+    fn block(&mut self) -> Result<Block> {
+        self.need("{")?;
+        let mut out = Vec::new();
+        loop {
+            self.newlines();
+            if self.sym("}") {
+                return Ok(out);
+            }
+            if *self.peek() == Tok::Eof {
+                return self.expected("`}`");
+            }
+            out.push(self.stmt()?);
+            self.end_of_stmt()?;
+        }
+    }
+
+    fn stmt(&mut self) -> Result<Stmt> {
+        let start = self.span();
+        let kind = if self.word("let") {
+            let mutable = self.word("mut");
+            let name = self.name("a variable name")?;
+            self.need("=")?;
+            self.newlines();
+            StmtKind::Let { name, mutable, value: self.expr()? }
+        } else if self.word("while") {
+            StmtKind::While { cond: self.expr()?, body: self.block()? }
+        } else if self.word("for") {
+            let var = self.name("a variable name")?;
+            if !self.word("in") {
+                return self.expected("`in`");
+            }
+            let from = self.expr()?;
+            self.need("..")?;
+            StmtKind::For { var, from, to: self.expr()?, body: self.block()? }
+        } else if self.word("break") {
+            StmtKind::Break
+        } else if self.word("continue") {
+            StmtKind::Continue
+        } else if self.word("return") {
+            let bare = matches!(self.peek(), Tok::Newline | Tok::Eof | Tok::Sym("}"));
+            StmtKind::Return(if bare { None } else { Some(self.expr()?) })
+        } else if self.word("assert") {
+            StmtKind::Assert(self.expr()?)
+        } else if self.is_word("fn") || self.is_word("test") {
+            return err(start, "functions and tests can only be defined at the top level");
+        } else {
+            let e = self.expr()?;
+            match e.kind {
+                ExprKind::Name(ref text) if self.sym("=") => {
+                    self.newlines();
+                    let name = Name { text: text.clone(), span: e.span };
+                    StmtKind::Assign { name, value: self.expr()? }
+                }
+                _ => StmtKind::Expr(e),
+            }
+        };
+        Ok(Stmt { kind, span: start.to(self.prev_span()) })
+    }
+
+    fn expr(&mut self) -> Result<Expr> {
+        let source = self.binary(0)?;
+        if !self.sym_on_next_line("|>") {
+            return Ok(source);
+        }
+        let mut source = source;
+        let mut steps = Vec::new();
+        loop {
+            self.newlines();
+            if let Some(name) = self.own_step() {
+                // `t |> f(x)` is another way to write `f(t, x)`.
+                if !steps.is_empty() {
+                    let span = source.span.to(steps.last().map_or(source.span, |s: &Step| s.span));
+                    let steps = std::mem::take(&mut steps);
+                    source = Expr { kind: ExprKind::Pipe(Box::new(source), steps), span };
+                }
+                let mut args = vec![source];
+                if self.sym("(") {
+                    args.extend(self.args()?);
+                }
+                let span = name.span.to(self.prev_span());
+                source = Expr { kind: ExprKind::Call(name, args), span };
+            } else {
+                steps.push(self.step()?);
+            }
+            if !self.sym_on_next_line("|>") {
+                break;
+            }
+        }
+        if steps.is_empty() {
+            return Ok(source);
+        }
+        let span = source.span.to(self.prev_span());
+        Ok(Expr { kind: ExprKind::Pipe(Box::new(source), steps), span })
+    }
+
+    /// The arguments of a call, after the `(`.
+    fn args(&mut self) -> Result<Vec<Expr>> {
+        let mut args = Vec::new();
+        while !self.sym(")") {
+            args.push(self.expr()?);
+            if !self.sym(",") {
+                self.need(")")?;
+                break;
+            }
+        }
+        Ok(args)
+    }
+
+    /// The name of a function of the script, if that is the next step.
+    fn own_step(&mut self) -> Option<Name> {
+        let Tok::Ident(name) = self.peek() else { return None };
+        if STEPS.contains(&name.as_str()) || !self.funcs.contains(name) {
+            return None;
+        }
+        let name = Name { text: name.clone(), span: self.span() };
+        self.pos += 1;
+        Some(name)
+    }
+
+    fn step(&mut self) -> Result<Step> {
+        let start = self.span();
+        let verb = match self.next() {
+            Tok::Ident(s) => s,
+            other => {
+                return err(
+                    start,
+                    format!("expected a step such as `where`, found {}", describe(&other)),
+                );
+            }
+        };
+        let kind = match verb.as_str() {
+            "where" => StepKind::Where(self.binary(0)?),
+            "derive" => StepKind::Derive(self.list(|p| {
+                let name = p.name("a new column name")?;
+                p.need("=")?;
+                Ok((name, p.binary(0)?))
+            })?),
+            "select" => StepKind::Select(self.names("a column name")?),
+            "drop" if self.word("missing") => StepKind::DropMissing(self.names("a column name")?),
+            "drop" => StepKind::Drop(self.names("a column name")?),
+            "rename" => StepKind::Rename(self.list(|p| {
+                let new = p.name("the new name")?;
+                p.need("=")?;
+                Ok((new, p.name("the current column name")?))
+            })?),
+            "sort" => StepKind::Sort(self.list(|p| {
+                let descending = p.sym("-");
+                Ok((p.name("a column name")?, descending))
+            })?),
+            "take" => StepKind::Take(self.binary(0)?),
+            "group" => {
+                let keys = self.names("a column name")?;
+                StepKind::Group(keys, self.aggs()?)
+            }
+            "summarize" => StepKind::Group(Vec::new(), self.aggs()?),
+            "compute" => StepKind::Compute(self.agg()?),
+            "join" | "left_join" => {
+                let table = self.name("a table name")?;
+                if !self.word("on") {
+                    return self.expected("`on`");
+                }
+                let kind = if verb == "join" { JoinKind::Inner } else { JoinKind::Left };
+                StepKind::Join(kind, table, self.names("a column name")?)
+            }
+            "correlate" => StepKind::Stat(Stat::Correlate, self.names("a column name")?),
+            "regress" | "compare" => {
+                let (stat, link) = match verb.as_str() {
+                    "regress" => (Stat::Regress, "on"),
+                    _ => (Stat::Compare, "by"),
+                };
+                let mut names = vec![self.name("a column name")?];
+                if !self.word(link) {
+                    return self.expected(&format!("`{link}`"));
+                }
+                match stat {
+                    Stat::Regress => names.extend(self.names("a column name")?),
+                    _ => names.push(self.name("a column name")?),
+                }
+                StepKind::Stat(stat, names)
+            }
+            "bars" | "histogram" | "plot" => {
+                let chart = match verb.as_str() {
+                    "bars" => Chart::Bars,
+                    "histogram" => Chart::Histogram,
+                    _ => Chart::Plot,
+                };
+                let mut names = vec![self.name("a column name")?];
+                if chart != Chart::Histogram {
+                    if !self.word("by") {
+                        return self.expected("`by`");
+                    }
+                    names.push(self.name("a column name")?);
+                }
+                let file = match self.word("to") {
+                    true => Some(self.string("a file name in quotes")?),
+                    false => None,
+                };
+                StepKind::Chart(chart, names, file)
+            }
+            "show" => StepKind::Show,
+            "save" => StepKind::Save(self.string("a file name in quotes")?),
+            other => {
+                let help = match (hints::step(other), closest(other, STEPS.iter().copied())) {
+                    (Some(hint), _) => hint.to_string(),
+                    (None, Some(s)) => format!("did you mean `{s}`?"),
+                    (None, None) => format!("the steps are {}", STEPS.join(", ")),
+                };
+                return err_help(start, format!("there is no step `{other}`"), help);
+            }
+        };
+        Ok(Step { kind, span: start.to(self.prev_span()) })
+    }
+
+    fn aggs(&mut self) -> Result<Vec<(Name, Agg)>> {
+        self.need("{")?;
+        let mut out = Vec::new();
+        loop {
+            while self.sym(",") || *self.peek() == Tok::Newline {
+                self.newlines();
+            }
+            if self.sym("}") {
+                break;
+            }
+            let name = self.name("a new column name")?;
+            self.need("=")?;
+            out.push((name, self.agg()?));
+            if !matches!(self.peek(), Tok::Sym("," | "}") | Tok::Newline) {
+                return err_help(
+                    self.span(),
+                    "a summary column holds one aggregate call",
+                    "combine results in a following `|> derive` step",
+                );
+            }
+        }
+        if out.is_empty() {
+            return err_help(
+                self.prev_span(),
+                "this summary is empty",
+                "add at least one line such as `n = count()`",
+            );
+        }
+        Ok(out)
+    }
+
+    fn agg(&mut self) -> Result<Agg> {
+        let func = self.name("an aggregate such as `count()`")?;
+        self.need("(")?;
+        let arg = if self.sym(")") {
+            None
+        } else {
+            let e = self.binary(0)?;
+            self.need(")")?;
+            Some(e)
+        };
+        let span = func.span.to(self.prev_span());
+        Ok(Agg { func, arg, span })
+    }
+
+    fn op(&self, level: u8) -> Option<Op> {
+        Some(match (level, self.peek()) {
+            (0, Tok::Ident(s)) if s == "or" => Op::Or,
+            (1, Tok::Ident(s)) if s == "and" => Op::And,
+            (3, Tok::Sym("==")) => Op::Eq,
+            (3, Tok::Sym("!=")) => Op::Ne,
+            (3, Tok::Sym("<")) => Op::Lt,
+            (3, Tok::Sym("<=")) => Op::Le,
+            (3, Tok::Sym(">")) => Op::Gt,
+            (3, Tok::Sym(">=")) => Op::Ge,
+            (5, Tok::Sym("+")) => Op::Add,
+            (5, Tok::Sym("-")) => Op::Sub,
+            (6, Tok::Sym("*")) => Op::Mul,
+            (6, Tok::Sym("/")) => Op::Div,
+            (6, Tok::Sym("//")) => Op::IntDiv,
+            (6, Tok::Sym("%")) => Op::Rem,
+            _ => return None,
+        })
+    }
+
+    /// Levels, loosest first: or, and, not, comparison, ??, + -, * / // %.
+    fn binary(&mut self, level: u8) -> Result<Expr> {
+        let start = self.span();
+        if level == 2 {
+            if self.word("not") {
+                let e = self.binary(2)?;
+                let span = start.to(e.span);
+                return Ok(Expr { kind: ExprKind::Not(Box::new(e)), span });
+            }
+            return self.binary(3);
+        }
+        if level == 7 {
+            return self.unary();
+        }
+        let mut left = self.binary(level + 1)?;
+        if level == 4 {
+            while self.sym("??") {
+                self.newlines();
+                let right = self.binary(5)?;
+                let span = left.span.to(right.span);
+                left = Expr { kind: ExprKind::Default(Box::new(left), Box::new(right)), span };
+            }
+            return Ok(left);
+        }
+        if level == 3 && self.word("is") {
+            let not = self.word("not");
+            if !self.word("missing") {
+                return self.expected("`missing`");
+            }
+            let span = left.span.to(self.prev_span());
+            return Ok(Expr { kind: ExprKind::IsMissing(Box::new(left), not), span });
+        }
+        while let Some(op) = self.op(level) {
+            let op_span = self.span();
+            self.pos += 1;
+            self.newlines();
+            let right = self.binary(level + 1)?;
+            let span = left.span.to(right.span);
+            left = Expr { kind: ExprKind::Bin(op, Box::new(left), Box::new(right)), span };
+            if level == 3 {
+                if self.op(3).is_some() {
+                    return err_help(
+                        op_span.to(self.span()),
+                        "comparisons cannot be chained",
+                        "write `a < b and b < c`",
+                    );
+                }
+                break;
+            }
+        }
+        Ok(left)
+    }
+
+    fn unary(&mut self) -> Result<Expr> {
+        let start = self.span();
+        if self.sym("-") {
+            let e = self.unary()?;
+            let span = start.to(e.span);
+            let kind = match e.kind {
+                ExprKind::Int(v) => ExprKind::Int(-v),
+                ExprKind::Float(v) => ExprKind::Float(-v),
+                _ => ExprKind::Neg(Box::new(e)),
+            };
+            return Ok(Expr { kind, span });
+        }
+        self.primary()
+    }
+
+    fn primary(&mut self) -> Result<Expr> {
+        let start = self.span();
+        let kind = match self.peek().clone() {
+            Tok::Int(v) => {
+                self.pos += 1;
+                ExprKind::Int(v)
+            }
+            Tok::Float(v) => {
+                self.pos += 1;
+                ExprKind::Float(v)
+            }
+            Tok::Str(s) => {
+                self.pos += 1;
+                ExprKind::Str(s)
+            }
+            Tok::Date(v) => {
+                self.pos += 1;
+                ExprKind::Date(v)
+            }
+            Tok::Sym("(") => {
+                self.pos += 1;
+                let e = self.expr()?;
+                self.need(")")?;
+                return Ok(Expr { kind: e.kind, span: start.to(self.prev_span()) });
+            }
+            Tok::Ident(w) => match w.as_str() {
+                "true" | "false" => {
+                    self.pos += 1;
+                    ExprKind::Bool(w == "true")
+                }
+                "missing" => {
+                    self.pos += 1;
+                    ExprKind::Missing
+                }
+                "if" => {
+                    self.pos += 1;
+                    self.if_rest()?
+                }
+                "load" => {
+                    self.pos += 1;
+                    let file = self.string("a file name in quotes")?;
+                    let sheet = match self.word("sheet") {
+                        true => Some(self.string("the name of a sheet in quotes")?),
+                        false => None,
+                    };
+                    ExprKind::Load(file, sheet)
+                }
+                "table" => {
+                    self.pos += 1;
+                    self.table()?
+                }
+                _ => return self.name_or_call(),
+            },
+            Tok::Quoted(_) => return self.name_or_call(),
+            _ => return self.expected("a value"),
+        };
+        Ok(Expr { kind, span: start.to(self.prev_span()) })
+    }
+
+    fn name_or_call(&mut self) -> Result<Expr> {
+        let name = self.name("a value")?;
+        let span = name.span;
+        if !self.sym("(") {
+            return Ok(Expr { kind: ExprKind::Name(name.text), span });
+        }
+        let args = self.args()?;
+        Ok(Expr { kind: ExprKind::Call(name, args), span: span.to(self.prev_span()) })
+    }
+
+    fn if_rest(&mut self) -> Result<ExprKind> {
+        let cond = Box::new(self.expr()?);
+        let then = self.block()?;
+        let back = self.pos;
+        self.newlines();
+        if !self.word("else") {
+            self.pos = back;
+            return Ok(ExprKind::If(cond, then, None));
+        }
+        let start = self.span();
+        let other = if self.word("if") {
+            let kind = self.if_rest()?;
+            let span = start.to(self.prev_span());
+            vec![Stmt { kind: StmtKind::Expr(Expr { kind, span }), span }]
+        } else {
+            self.block()?
+        };
+        Ok(ExprKind::If(cond, then, Some(other)))
+    }
+
+    fn table(&mut self) -> Result<ExprKind> {
+        self.need("{")?;
+        let mut cols = Vec::new();
+        loop {
+            while self.sym(",") || *self.peek() == Tok::Newline {
+                self.newlines();
+            }
+            if self.sym("}") {
+                return Ok(ExprKind::Table(cols));
+            }
+            let name = self.name("a column name")?;
+            self.need("=")?;
+            self.need("[")?;
+            let mut cells = Vec::new();
+            while !self.sym("]") {
+                cells.push(self.unary()?);
+                if !self.sym(",") {
+                    self.need("]")?;
+                    break;
+                }
+            }
+            cols.push((name, cells));
+        }
+    }
+}

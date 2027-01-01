@@ -1,0 +1,3 @@
+fn again(t: table) -> table { again(t |> take 1) }
+let t = table { a = [1] }
+again(t) |> show

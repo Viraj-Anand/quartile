@@ -1,0 +1,6 @@
+error: `height` is a float, so equal-looking values may not group together
+ --> tests/errors/float_group.qtl:1:59
+  |
+1 | load "../data/people.csv" |> drop missing height |> group height { n = count() } |> show
+  |                                                           ^^^^^^
+  = help: turn it into whole numbers first, such as `derive g = round(height)`

@@ -1,0 +1,6 @@
+error: `wrap` prints, so it cannot be used inside a pipeline
+ --> tests/errors/print_in_kernel.qtl:6:41
+  |
+6 | load "../data/people.csv" |> derive y = wrap(name) |> show
+  |                                         ^^^^^^^^^^
+  = help: rows are processed on several cores at once, in no fixed order

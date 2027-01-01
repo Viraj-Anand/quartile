@@ -1,0 +1,1692 @@
+//! Name resolution and type checking, against the real data files.
+use crate::aggregates::{self, Kind};
+use crate::ast::*;
+use crate::chart::Chart;
+use crate::diag::{Result, Span, closest, err, err_help, line_of};
+use crate::files;
+use crate::functions;
+use crate::hints;
+use crate::ir::*;
+use crate::stats::Stat;
+use crate::table::Table;
+use crate::text;
+use crate::types::*;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+#[derive(Clone)]
+struct Var {
+    slot: usize,
+    ty: Type,
+    mutable: bool,
+}
+
+#[derive(Clone)]
+struct Col {
+    field: Field,
+    source: Source,
+}
+
+/// State while checking the steps of a pipeline.
+struct Rows {
+    cols: Vec<Col>,
+    captures: Vec<TExpr>,
+    /// The input columns that the kernel being built uses.
+    reads: Vec<usize>,
+    /// Slots from here on belong to the kernel, earlier ones are captured.
+    first_slot: usize,
+    /// Whether an expression over columns is being checked.
+    active: bool,
+}
+
+struct Checker<'a> {
+    src: &'a str,
+    dir: PathBuf,
+    sigs: HashMap<String, usize>,
+    funcs: &'a [Func],
+    /// For each function: whether it prints, and which functions it calls.
+    prints: Vec<bool>,
+    calls: Vec<Vec<usize>>,
+    kernel_calls: Vec<(usize, Span)>,
+    current: Option<usize>,
+    scopes: Vec<HashMap<String, Var>>,
+    slots: usize,
+    loops: usize,
+    in_test: bool,
+    rows: Option<Rows>,
+    plans: Vec<Plan>,
+    tables: Vec<Arc<Table>>,
+    files: HashMap<(PathBuf, Option<String>), usize>,
+    /// Checked functions. Those on tables come after the others, once for
+    /// each kind of table they are used with.
+    done: Vec<TFunc>,
+    copies: Vec<Copy>,
+    /// The functions on tables that are being checked.
+    open: Vec<usize>,
+    /// The columns of the table that the current function gives.
+    result: Option<Arc<Schema>>,
+}
+
+/// A function on tables, checked for tables with these columns.
+struct Copy {
+    func: usize,
+    tables: Vec<Arc<Schema>>,
+    id: usize,
+    ty: Type,
+}
+
+/// Whether two tables have the same columns.
+fn alike(a: &Schema, b: &Schema) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.name == b.name && a.ty == b.ty)
+}
+
+fn columns(schema: &Schema) -> String {
+    let columns: Vec<String> = schema.iter().map(|f| format!("{}: {}", f.name, f.ty)).collect();
+    columns.join(", ")
+}
+
+pub fn check(program: &Program, src: &str, dir: &Path) -> Result<Module> {
+    let mut sigs = HashMap::new();
+    for (i, f) in program.funcs.iter().enumerate() {
+        if functions::all().any(|b| b.name == f.name.text) || f.name.text == "print" {
+            return err(f.name.span, format!("`{}` is already a built-in function", f.name.text));
+        }
+        if sigs.insert(f.name.text.clone(), i).is_some() {
+            return err(f.name.span, format!("there are two functions named `{}`", f.name.text));
+        }
+    }
+    let n = program.funcs.len();
+    let mut c = Checker {
+        src,
+        dir: dir.to_path_buf(),
+        sigs,
+        funcs: &program.funcs,
+        prints: vec![false; n],
+        calls: vec![Vec::new(); n],
+        kernel_calls: Vec::new(),
+        current: None,
+        scopes: Vec::new(),
+        slots: 0,
+        loops: 0,
+        in_test: false,
+        rows: None,
+        plans: Vec::new(),
+        tables: Vec::new(),
+        files: HashMap::new(),
+        done: Vec::new(),
+        copies: Vec::new(),
+        open: Vec::new(),
+        result: None,
+    };
+    for (i, f) in program.funcs.iter().enumerate() {
+        c.current = Some(i);
+        let func = if f.on_tables() {
+            // Only its copies are used.
+            let body = TBlock { stmts: Vec::new(), tail: None, ty: Type::Unit };
+            TFunc { params: Vec::new(), ret: None, body, on_tables: true }
+        } else {
+            c.func(f, &[])?.0
+        };
+        c.done.push(func);
+    }
+    c.current = None;
+    let main = c.top(&program.main)?;
+    c.in_test = true;
+    let mut tests = Vec::new();
+    for (name, body) in &program.tests {
+        tests.push((name.clone(), c.top(body)?));
+    }
+    c.no_printing_in_kernels()?;
+    Ok(Module { funcs: c.done, main, tests, plans: c.plans, tables: c.tables })
+}
+
+fn value(ty: Ty, kind: TKind, line: usize) -> TExpr {
+    TExpr { ty: Type::Value(ty), kind, line }
+}
+
+impl Checker<'_> {
+    fn line(&self, span: Span) -> usize {
+        line_of(self.src, span.start)
+    }
+
+    fn no_printing_in_kernels(&mut self) -> Result<()> {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for i in 0..self.prints.len() {
+                if !self.prints[i] && self.calls[i].iter().any(|c| self.prints[*c]) {
+                    self.prints[i] = true;
+                    changed = true;
+                }
+            }
+        }
+        for (f, span) in &self.kernel_calls {
+            if self.prints[*f] {
+                return err_help(
+                    *span,
+                    format!(
+                        "`{}` prints, so it cannot be used inside a pipeline",
+                        self.funcs[*f].name.text
+                    ),
+                    "rows are processed on several cores at once, in no fixed order",
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn top(&mut self, body: &Block) -> Result<TBlock> {
+        self.scopes.clear();
+        self.slots = 0;
+        self.block(body, false)
+    }
+
+    /// Checks a function; `tables` has the columns of its tables. Also gives
+    /// the type of its result.
+    fn func(&mut self, f: &Func, tables: &[Arc<Schema>]) -> Result<(TFunc, Type)> {
+        self.scopes = vec![HashMap::new()];
+        self.slots = 0;
+        self.result = None;
+        let mut params = Vec::new();
+        let mut tables = tables.iter();
+        for (name, shape) in &f.params {
+            if self.scopes[0].contains_key(&name.text) {
+                return err(name.span, format!("there are two parameters named `{}`", name.text));
+            }
+            let (ty, stored) = match shape {
+                Shape::Value(ty) => (Type::Value(*ty), *ty),
+                Shape::Table => (Type::Table(tables.next().unwrap().clone()), INT),
+            };
+            params.push((self.declare(name, ty, false), stored));
+        }
+        let mut body = self.block(&f.body, f.ret.is_some())?;
+        let mut stored = None;
+        let mut ty = Type::Unit;
+        if let Some(ret) = f.ret {
+            match (body.tail.take(), &body.ty) {
+                (_, Type::Never) => {}
+                (Some(tail), _) => {
+                    let span = f.body.last().unwrap().span;
+                    let tail = self.give(*tail, ret, span)?;
+                    body.ty = tail.ty.clone();
+                    body.tail = Some(Box::new(tail));
+                }
+                (None, _) => {
+                    return err_help(
+                        f.name.span,
+                        format!(
+                            "`{}` promises to return {}, but can end without a value",
+                            f.name.text,
+                            match ret {
+                                Shape::Value(ty) => ty.to_string(),
+                                Shape::Table => "a table".into(),
+                            }
+                        ),
+                        "make the value the last line of the function, or use `return`",
+                    );
+                }
+            }
+            (stored, ty) = match (ret, self.result.take()) {
+                (Shape::Value(ty), _) => (Some(ty), Type::Value(ty)),
+                (Shape::Table, Some(schema)) => (Some(INT), Type::Table(schema)),
+                (Shape::Table, None) => {
+                    return err(f.name.span, format!("`{}` never gives a table", f.name.text));
+                }
+            };
+        }
+        Ok((TFunc { params, ret: stored, body, on_tables: f.on_tables() }, ty))
+    }
+
+    /// Checks a result of the current function.
+    fn give(&mut self, e: TExpr, shape: Shape, span: Span) -> Result<TExpr> {
+        let ty = match shape {
+            Shape::Value(ty) => return self.coerce(e, ty, span, "the result"),
+            Shape::Table => &e.ty,
+        };
+        let Type::Table(schema) = ty else {
+            return err(span, "the result must be a table, but this is not one");
+        };
+        match &self.result {
+            Some(other) if !alike(other, schema) => err_help(
+                span,
+                "all results of a function must have the same columns",
+                format!("this has {}; another result has {}", columns(schema), columns(other)),
+            ),
+            _ => {
+                self.result = Some(schema.clone());
+                Ok(e)
+            }
+        }
+    }
+
+    /// The checked copy of a function on tables for these arguments.
+    fn copy(&mut self, func: usize, tables: Vec<Arc<Schema>>, span: Span) -> Result<(usize, Type)> {
+        let same =
+            |c: &&Copy| c.func == func && c.tables.iter().zip(&tables).all(|(a, b)| alike(a, b));
+        if let Some(c) = self.copies.iter().find(same) {
+            return Ok((c.id, c.ty.clone()));
+        }
+        let f = &self.funcs[func];
+        let name = &f.name.text;
+        if self.open.contains(&func) {
+            return err_help(
+                span,
+                format!("`{name}` works with tables, so it cannot call itself"),
+                "repeat the work with `for` or `while`",
+            );
+        }
+        let scopes = std::mem::take(&mut self.scopes);
+        let outer = (self.slots, self.loops, self.current, self.in_test, self.result.take());
+        let rows = self.rows.take();
+        (self.loops, self.current, self.in_test) = (0, Some(func), false);
+        self.open.push(func);
+        let checked = self.func(f, &tables);
+        self.open.pop();
+        self.scopes = scopes;
+        self.rows = rows;
+        (self.slots, self.loops, self.current, self.in_test, self.result) = outer;
+        let (checked, ty) = checked.map_err(|mut e| {
+            let with = if tables.is_empty() { "" } else { " with " };
+            let list: Vec<String> =
+                tables.iter().map(|t| format!("a table of {}", columns(t))).collect();
+            let line = self.line(span);
+            e.notes.push(format!("line {line} calls `{name}`{with}{}", list.join(" and ")));
+            e
+        })?;
+        self.done.push(checked);
+        let id = self.done.len() - 1;
+        self.copies.push(Copy { func, tables, id, ty: ty.clone() });
+        Ok((id, ty))
+    }
+
+    fn declare(&mut self, name: &Name, ty: Type, mutable: bool) -> usize {
+        let slot = self.slots;
+        self.slots += 1;
+        self.scopes.last_mut().unwrap().insert(name.text.clone(), Var { slot, ty, mutable });
+        slot
+    }
+
+    /// `wants` says whether the last expression is the value of the block.
+    fn block(&mut self, body: &Block, wants: bool) -> Result<TBlock> {
+        self.scopes.push(HashMap::new());
+        let mut out = TBlock { stmts: Vec::new(), tail: None, ty: Type::Unit };
+        for (i, s) in body.iter().enumerate() {
+            if matches!(out.ty, Type::Never) {
+                return err(s.span, "this line can never run");
+            }
+            if let (StmtKind::Expr(e), true) = (&s.kind, wants && i + 1 == body.len()) {
+                let e = self.expr(e, true)?;
+                out.ty = e.ty.clone();
+                if matches!(e.ty, Type::Unit | Type::Never) {
+                    out.stmts.push(TStmt::Expr(e));
+                } else {
+                    out.tail = Some(Box::new(e));
+                }
+            } else {
+                let (stmt, never) = self.stmt(s)?;
+                out.stmts.push(stmt);
+                if never {
+                    out.ty = Type::Never;
+                }
+            }
+        }
+        self.scopes.pop();
+        Ok(out)
+    }
+
+    fn in_kernel(&self) -> bool {
+        self.rows.as_ref().is_some_and(|r| r.active)
+    }
+
+    fn stmt(&mut self, s: &Stmt) -> Result<(TStmt, bool)> {
+        let mut never = false;
+        let out = match &s.kind {
+            StmtKind::Let { name, mutable, value } => {
+                let e = self.expr(value, true)?;
+                match e.ty {
+                    Type::Value(_) => {}
+                    Type::Table(_) if !*mutable => {}
+                    Type::Table(_) => {
+                        return err_help(
+                            name.span,
+                            "a table variable cannot be `mut`",
+                            "give each new table its own name",
+                        );
+                    }
+                    Type::Missing => {
+                        return err(value.span, "`missing` alone does not say which type it is");
+                    }
+                    _ => return err(value.span, "this does not give a value"),
+                }
+                if self
+                    .rows
+                    .as_ref()
+                    .is_some_and(|r| r.cols.iter().any(|c| c.field.name == name.text))
+                {
+                    return err(name.span, format!("`{}` is already a column here", name.text));
+                }
+                TStmt::Set(self.declare(name, e.ty.clone(), *mutable), e)
+            }
+            StmtKind::Assign { name, value } => {
+                let Some(var) = self.lookup(&name.text) else {
+                    return err_help(
+                        name.span,
+                        format!("there is no variable `{}`", name.text),
+                        format!("create it with `let mut {} = ...`", name.text),
+                    );
+                };
+                if self.rows.as_ref().is_some_and(|r| var.slot < r.first_slot) {
+                    return err(name.span, "a pipeline cannot change variables outside it");
+                }
+                if !var.mutable {
+                    return err_help(
+                        name.span,
+                        format!("`{}` cannot be changed", name.text),
+                        format!("create it with `let mut {}` to allow changes", name.text),
+                    );
+                }
+                let e = self.expr(value, true)?;
+                let Type::Value(ty) = var.ty else { unreachable!() };
+                TStmt::Set(var.slot, self.coerce(e, ty, value.span, "this variable")?)
+            }
+            StmtKind::While { cond, body } => {
+                let cond = self.want(cond, BOOL, "a condition")?;
+                TStmt::While(cond, self.loop_body(body)?)
+            }
+            StmtKind::For { var, from, to, body } => {
+                let from = self.want(from, INT, "a range")?;
+                let to = self.want(to, INT, "a range")?;
+                self.scopes.push(HashMap::new());
+                let limit = self.slots;
+                self.slots += 1;
+                let var = self.declare(var, Type::Value(INT), false);
+                let body = self.loop_body(body)?;
+                self.scopes.pop();
+                TStmt::For { var, limit, from, to, body }
+            }
+            StmtKind::Break | StmtKind::Continue => {
+                if self.loops == 0 {
+                    return err(s.span, "this only works inside a loop");
+                }
+                never = true;
+                if matches!(s.kind, StmtKind::Break) { TStmt::Break } else { TStmt::Continue }
+            }
+            StmtKind::Return(e) => {
+                let Some(f) = self.current.filter(|_| !self.in_kernel()) else {
+                    return err(s.span, "`return` only works inside a function");
+                };
+                never = true;
+                TStmt::Return(match (e, self.funcs[f].ret) {
+                    (None, None) => None,
+                    (Some(e), Some(shape)) => {
+                        let t = self.expr(e, true)?;
+                        Some(self.give(t, shape, e.span)?)
+                    }
+                    (None, Some(ty)) => {
+                        return err(
+                            s.span,
+                            match ty {
+                                Shape::Value(ty) => format!("this function must return {ty}"),
+                                Shape::Table => "this function must return a table".into(),
+                            },
+                        );
+                    }
+                    (Some(e), None) => {
+                        return err_help(
+                            e.span,
+                            "this function does not say that it returns a value",
+                            "add the type after the parameters, such as `-> float`",
+                        );
+                    }
+                })
+            }
+            StmtKind::Assert(e) => {
+                if !self.in_test || self.in_kernel() {
+                    return err(s.span, "`assert` only works inside a `test`");
+                }
+                TStmt::Assert(self.want(e, BOOL, "an assertion")?, self.line(s.span))
+            }
+            StmtKind::Expr(e) => {
+                if let ExprKind::Pipe(_, steps) = &e.kind {
+                    let last = steps.last().unwrap();
+                    if !matches!(
+                        last.kind,
+                        StepKind::Show | StepKind::Save(_) | StepKind::Chart(..)
+                    ) {
+                        return err_help(
+                            last.span,
+                            "the result of this pipeline is never used",
+                            "end it with `|> show`, or keep it with `let name = ...`",
+                        );
+                    }
+                }
+                let span = e.span;
+                let e = self.expr(e, false)?;
+                if matches!((&e.kind, &e.ty), (TKind::Call(..), Type::Table(_))) {
+                    return err_help(
+                        span,
+                        "the table that this gives is never used",
+                        "add `|> show`, or keep it with `let name = ...`",
+                    );
+                }
+                if let TKind::Run { plan, .. } = &e.kind {
+                    self.plans[*plan].unused = true;
+                }
+                never = matches!(e.ty, Type::Never);
+                TStmt::Expr(e)
+            }
+        };
+        Ok((out, never))
+    }
+
+    fn loop_body(&mut self, body: &Block) -> Result<TBlock> {
+        self.loops += 1;
+        let out = self.block(body, false);
+        self.loops -= 1;
+        out
+    }
+
+    fn lookup(&self, name: &str) -> Option<Var> {
+        self.scopes.iter().rev().find_map(|s| s.get(name)).cloned()
+    }
+
+    fn want(&mut self, e: &Expr, ty: Ty, what: &str) -> Result<TExpr> {
+        let t = self.expr(e, true)?;
+        self.coerce(t, ty, e.span, what)
+    }
+
+    /// Converts to `want` if that loses nothing, or explains why it cannot.
+    fn coerce(&self, e: TExpr, want: Ty, span: Span, what: &str) -> Result<TExpr> {
+        let line = e.line;
+        let have = match e.ty {
+            Type::Never => {
+                return err(span, format!("{what} must be {want}, but this gives no value"));
+            }
+            Type::Missing if want.maybe => {
+                return Ok(value(want, TKind::Const(want.base.missing()), line));
+            }
+            Type::Missing => {
+                return err_help(
+                    span,
+                    format!("{what} must be {want}, which cannot be missing"),
+                    format!("write the type as `{want}?` if it may be missing"),
+                );
+            }
+            Type::Value(t) => t,
+            Type::Table(_) => {
+                return err(span, format!("{what} must be {want}, but this is a table"));
+            }
+            Type::Unit => {
+                return err(span, format!("{what} must be {want}, but this gives no value"));
+            }
+        };
+        if have.maybe && !want.maybe {
+            return self.may_be_missing(&e, span);
+        }
+        if have.base == want.base {
+            return Ok(TExpr { ty: Type::Value(want), ..e });
+        }
+        if have.base == Base::Int && want.base == Base::Float {
+            let ty = Ty { maybe: have.maybe, ..FLOAT };
+            return Ok(value(ty, TKind::ToFloat(Box::new(e)), line));
+        }
+        err(span, format!("{what} must be {want}, but this is {have}"))
+    }
+
+    fn may_be_missing<T>(&self, e: &TExpr, span: Span) -> Result<T> {
+        let text = &self.src[span.start..span.end];
+        let mut help = format!("give a replacement with `{text} ?? ...`");
+        if let (TKind::Column(s), Some(rows)) = (&e.kind, &self.rows) {
+            let col = rows.cols.iter().find(|c| c.source == *s).unwrap();
+            help += &format!(", or remove those rows first with `|> drop missing {text}`");
+            if let Some((missing, all)) = col.field.seen.filter(|s| s.0 > 0) {
+                help = format!("{missing} of {all} rows have no `{}`; {help}", col.field.name);
+            }
+        }
+        err_help(span, format!("`{text}` may be missing here"), help)
+    }
+
+    fn number(&mut self, e: &Expr, what: &str) -> Result<(TExpr, Base)> {
+        let t = self.expr(e, true)?;
+        match t.ty {
+            Type::Value(ty) if ty.maybe => self.may_be_missing(&t, e.span),
+            Type::Value(ty) if matches!(ty.base, Base::Int | Base::Float) => Ok((t, ty.base)),
+            Type::Value(ty) => err(e.span, format!("{what} needs numbers, but this is {ty}")),
+            _ => err(e.span, format!("{what} needs numbers")),
+        }
+    }
+
+    fn expr(&mut self, e: &Expr, wants: bool) -> Result<TExpr> {
+        let line = self.line(e.span);
+        Ok(match &e.kind {
+            ExprKind::Int(v) => value(INT, TKind::Const(*v), line),
+            ExprKind::Float(v) => value(FLOAT, TKind::Const(v.to_bits() as i64), line),
+            ExprKind::Date(v) => value(DATE, TKind::Const(*v), line),
+            ExprKind::Bool(v) => value(BOOL, TKind::Const(*v as i64), line),
+            ExprKind::Str(s) => value(STR, TKind::Const(text::intern(s)), line),
+            ExprKind::Missing => TExpr { ty: Type::Missing, kind: TKind::Const(0), line },
+            ExprKind::Name(name) => self.name(name, e.span)?,
+            ExprKind::Neg(a) => {
+                let (a, base) = self.number(a, "`-`")?;
+                value(Ty { base, maybe: false }, TKind::Neg(Box::new(a)), line)
+            }
+            ExprKind::Not(a) => {
+                value(BOOL, TKind::Not(Box::new(self.want(a, BOOL, "`not`")?)), line)
+            }
+            ExprKind::Bin(op, a, b) => self.bin(*op, a, b, line)?,
+            ExprKind::Default(a, b) => {
+                let left = self.expr(a, true)?;
+                let right = self.expr(b, true)?;
+                let (left, right, ty) = self.unify(left, right, a.span, b.span)?;
+                let maybe = matches!(right.ty, Type::Value(t) if t.maybe);
+                value(Ty { maybe, ..ty }, TKind::Default(Box::new(left), Box::new(right)), line)
+            }
+            ExprKind::IsMissing(a, not) => {
+                let t = self.expr(a, true)?;
+                if !matches!(t.ty, Type::Value(_)) {
+                    return err(a.span, "only a value can be missing");
+                }
+                value(BOOL, TKind::IsMissing(Box::new(t), *not), line)
+            }
+            ExprKind::Call(name, args) => self.call(name, args, e.span, line)?,
+            ExprKind::If(cond, then, other) => {
+                let cond = self.want(cond, BOOL, "a condition")?;
+                let Some(other) = other else {
+                    if wants {
+                        return err_help(
+                            e.span,
+                            "this `if` has no value when its condition is false",
+                            "add an `else`",
+                        );
+                    }
+                    let then = self.block(then, false)?;
+                    return Ok(TExpr {
+                        ty: Type::Unit,
+                        kind: TKind::If(Box::new(cond), then, None),
+                        line,
+                    });
+                };
+                let (last_a, last_b) = (then.last().map(|s| s.span), other.last().map(|s| s.span));
+                let mut a = self.block(then, wants)?;
+                let mut b = self.block(other, wants)?;
+                let ty = match (a.tail.take(), b.tail.take()) {
+                    (Some(x), Some(y))
+                        if matches!((&x.ty, &y.ty), (Type::Table(_), Type::Table(_))) =>
+                    {
+                        if let (Type::Table(p), Type::Table(q)) = (&x.ty, &y.ty)
+                            && !alike(p, q)
+                        {
+                            return err_help(
+                                last_b.unwrap(),
+                                "both sides of this `if` must give the same columns",
+                                format!("this has {}; the other has {}", columns(q), columns(p)),
+                            );
+                        }
+                        let ty = x.ty.clone();
+                        (a.tail, b.tail) = (Some(x), Some(y));
+                        ty
+                    }
+                    (Some(x), Some(y)) => {
+                        let (x, y, ty) = self.unify(*x, *y, last_a.unwrap(), last_b.unwrap())?;
+                        a.tail = Some(Box::new(x));
+                        b.tail = Some(Box::new(y));
+                        Type::Value(ty)
+                    }
+                    (Some(x), None) if matches!(b.ty, Type::Never) => {
+                        let ty = x.ty.clone();
+                        a.tail = Some(x);
+                        ty
+                    }
+                    (None, Some(y)) if matches!(a.ty, Type::Never) => {
+                        let ty = y.ty.clone();
+                        b.tail = Some(y);
+                        ty
+                    }
+                    (None, None) if matches!((&a.ty, &b.ty), (Type::Never, Type::Never)) => {
+                        Type::Never
+                    }
+                    (None, None) if !wants => Type::Unit,
+                    (None, None) => return err(e.span, "neither side of this `if` gives a value"),
+                    _ => return err(e.span, "only one side of this `if` gives a value"),
+                };
+                a.ty = ty.clone();
+                b.ty = ty.clone();
+                TExpr { ty, kind: TKind::If(Box::new(cond), a, Some(b)), line }
+            }
+            ExprKind::Load(file, sheet) => {
+                self.tables_allowed(e.span)?;
+                let path = self.dir.join(file);
+                let key = (path.clone(), sheet.clone());
+                let id = match self.files.get(&key) {
+                    Some(id) => *id,
+                    None => {
+                        let table = match files::read(&path, sheet.as_deref()) {
+                            Ok(t) => t,
+                            Err(message) => {
+                                return err(e.span, format!("cannot load \"{file}\": {message}"));
+                            }
+                        };
+                        self.tables.push(Arc::new(table));
+                        self.files.insert(key, self.tables.len() - 1);
+                        self.tables.len() - 1
+                    }
+                };
+                self.const_table(id, line)
+            }
+            ExprKind::Table(cols) => {
+                self.tables_allowed(e.span)?;
+                let table = self.table_literal(cols, e.span)?;
+                self.tables.push(Arc::new(table));
+                self.const_table(self.tables.len() - 1, line)
+            }
+            ExprKind::Pipe(source, steps) => {
+                self.tables_allowed(e.span)?;
+                self.pipe(source, steps, line)?
+            }
+        })
+    }
+
+    fn const_table(&self, id: usize, line: usize) -> TExpr {
+        TExpr { ty: Type::Table(self.tables[id].schema.clone()), kind: TKind::ConstTable(id), line }
+    }
+
+    fn tables_allowed(&self, span: Span) -> Result<()> {
+        if self.rows.is_some() {
+            err_help(
+                span,
+                "a pipeline cannot contain another pipeline",
+                "store it first with `let`",
+            )
+        } else if let Some(f) = self.current.filter(|f| !self.funcs[*f].on_tables()) {
+            err_help(
+                span,
+                format!("`{}` works on values, not on tables", self.funcs[f].name.text),
+                "give it a parameter such as `orders: table`, or let it return `table`",
+            )
+        } else {
+            Ok(())
+        }
+    }
+
+    fn table_literal(&mut self, cols: &[(Name, Vec<Expr>)], span: Span) -> Result<Table> {
+        let Some(first) = cols.first() else {
+            return err(span, "a table needs at least one column");
+        };
+        let rows = first.1.len();
+        let mut schema: Schema = Vec::new();
+        let mut columns = Vec::new();
+        for (name, cells) in cols {
+            if schema.iter().any(|f| f.name == name.text) {
+                return err(name.span, format!("there are two columns named `{}`", name.text));
+            }
+            if cells.len() != rows {
+                return err(
+                    name.span,
+                    format!(
+                        "`{}` has {} values, but `{}` has {rows}",
+                        name.text,
+                        cells.len(),
+                        first.0.text
+                    ),
+                );
+            }
+            let mut ty: Option<Ty> = None;
+            let mut maybe = false;
+            for c in cells {
+                let t = match c.kind {
+                    ExprKind::Missing => {
+                        maybe = true;
+                        continue;
+                    }
+                    ExprKind::Int(_) => INT,
+                    ExprKind::Float(_) => FLOAT,
+                    ExprKind::Bool(_) => BOOL,
+                    ExprKind::Str(_) => STR,
+                    ExprKind::Date(_) => DATE,
+                    _ => return err(c.span, "a table can only contain plain values"),
+                };
+                ty = Some(match ty {
+                    None => t,
+                    Some(o) if o == t => t,
+                    Some(o) if [o, t].iter().all(|t| [INT, FLOAT].contains(t)) => FLOAT,
+                    Some(o) => {
+                        return err(c.span, format!("`{}` holds {o}, but this is {t}", name.text));
+                    }
+                });
+            }
+            let ty = Ty { maybe, ..ty.unwrap_or(STR) };
+            let mut col = Vec::with_capacity(rows);
+            for c in cells {
+                let e = self.want(c, ty, "this value")?;
+                col.push(match e.kind {
+                    TKind::Const(v) => v,
+                    TKind::ToFloat(inner) => match inner.kind {
+                        TKind::Const(v) => (v as f64).to_bits() as i64,
+                        _ => unreachable!(),
+                    },
+                    _ => unreachable!(),
+                });
+            }
+            let missing = col.iter().filter(|v| maybe && ty.base.is_missing(**v)).count();
+            schema.push(Field { name: name.text.clone(), ty, seen: Some((missing, rows)) });
+            columns.push(Arc::new(col));
+        }
+        Ok(Table { schema: Arc::new(schema), columns, rows, large: None })
+    }
+
+    /// Brings two expressions to one type.
+    fn unify(&self, a: TExpr, b: TExpr, sa: Span, sb: Span) -> Result<(TExpr, TExpr, Ty)> {
+        let ty = match (&a.ty, &b.ty) {
+            (Type::Value(x), Type::Value(y)) => {
+                let base = match (x.base, y.base) {
+                    (p, q) if p == q => p,
+                    (Base::Int, Base::Float) | (Base::Float, Base::Int) => Base::Float,
+                    _ => return err(sb, format!("this is {y}, but the other side is {x}")),
+                };
+                Ty { base, maybe: x.maybe || y.maybe }
+            }
+            (Type::Value(x), Type::Missing) | (Type::Missing, Type::Value(x)) => x.maybe(),
+            (Type::Missing, Type::Missing) => {
+                return err(sa, "`missing` alone does not say which type it is");
+            }
+            (Type::Value(_), _) => return err(sb, "this does not give a value"),
+            _ => return err(sa, "this does not give a value"),
+        };
+        // Keep each side as strict as it was, so `??` knows what it removes.
+        let side = |e: &TExpr| Ty { maybe: !matches!(e.ty, Type::Value(t) if !t.maybe), ..ty };
+        let (ta, tb) = (side(&a), side(&b));
+        Ok((self.coerce(a, ta, sa, "this")?, self.coerce(b, tb, sb, "this")?, ty))
+    }
+
+    fn bin(&mut self, op: Op, a: &Expr, b: &Expr, line: usize) -> Result<TExpr> {
+        if matches!(op, Op::And | Op::Or) {
+            let what = if op == Op::And { "`and`" } else { "`or`" };
+            let x = Box::new(self.want(a, BOOL, what)?);
+            let y = Box::new(self.want(b, BOOL, what)?);
+            return Ok(value(
+                BOOL,
+                if op == Op::And { TKind::And(x, y) } else { TKind::Or(x, y) },
+                line,
+            ));
+        }
+        let compare = matches!(op, Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge);
+        let left = self.expr(a, true)?;
+        let right = self.expr(b, true)?;
+        let sides = [(&left, a, b), (&right, b, a)];
+        for (t, e, other) in sides {
+            if matches!(t.ty, Type::Missing) && compare {
+                let text = &self.src[other.span.start..other.span.end];
+                return err_help(
+                    e.span,
+                    "nothing equals `missing`",
+                    format!("write `{text} is missing`"),
+                );
+            }
+        }
+        for (t, e, _) in sides {
+            if matches!(t.ty, Type::Value(ty) if ty.maybe) {
+                return self.may_be_missing(t, e.span);
+            }
+        }
+        let is_str = |t: &TExpr| matches!(t.ty, Type::Value(STR));
+        if op == Op::Add && is_str(&left) != is_str(&right) {
+            let other = if is_str(&left) { b } else { a };
+            let text = &self.src[other.span.start..other.span.end];
+            return err_help(
+                other.span,
+                "text can only be joined to text",
+                format!("convert it with `str({text})`"),
+            );
+        }
+        let base = |t: &TExpr| if let Type::Value(t) = t.ty { Some(t.base) } else { None };
+        match (base(&left), base(&right)) {
+            (Some(Base::Date), Some(Base::Int)) if matches!(op, Op::Add | Op::Sub) => {
+                let kind = TKind::MoveDate(op, Box::new(left), Box::new(right));
+                return Ok(value(DATE, kind, line));
+            }
+            (Some(Base::Date), Some(Base::Date)) if op == Op::Sub => {
+                let kind = TKind::Arith(op, Box::new(left), Box::new(right));
+                return Ok(value(INT, kind, line));
+            }
+            (Some(Base::Date), Some(Base::Str)) | (Some(Base::Str), Some(Base::Date)) => {
+                return err_help(
+                    a.span.to(b.span),
+                    "a date and a text cannot be used together",
+                    "write a date as `@2026-12-31`, or turn text into one with `to_date`",
+                );
+            }
+            _ => {}
+        }
+        let (x, y, ty) = self.unify(left, right, a.span, b.span)?;
+        let (x, y) = (Box::new(x), Box::new(y));
+        if compare {
+            if ty.base == Base::Bool && !matches!(op, Op::Eq | Op::Ne) {
+                return err(a.span.to(b.span), "true and false have no order");
+            }
+            return Ok(value(BOOL, TKind::Compare(op, x, y), line));
+        }
+        match ty.base {
+            Base::Str if op == Op::Add => return Ok(value(STR, TKind::Arith(op, x, y), line)),
+            Base::Date => {
+                return err_help(
+                    a.span.to(b.span),
+                    "this is not something dates can do",
+                    "add or subtract a number of days, or subtract two dates",
+                );
+            }
+            Base::Str | Base::Bool => {
+                return err(a.span.to(b.span), format!("cannot do arithmetic with {ty}"));
+            }
+            Base::Float if op == Op::IntDiv => {
+                return err_help(
+                    a.span.to(b.span),
+                    "`//` divides whole numbers",
+                    "use `/`, or `floor(a / b)`",
+                );
+            }
+            _ => {}
+        }
+        if op == Op::Div && ty.base == Base::Int {
+            let f = |e: Box<TExpr>| Box::new(value(FLOAT, TKind::ToFloat(e), line));
+            return Ok(value(FLOAT, TKind::Arith(op, f(x), f(y)), line));
+        }
+        Ok(value(ty, TKind::Arith(op, x, y), line))
+    }
+
+    fn name(&mut self, name: &str, span: Span) -> Result<TExpr> {
+        let line = self.line(span);
+        let var = self.lookup(name);
+        if self.in_kernel() {
+            let rows = self.rows.as_mut().unwrap();
+            let col = rows.cols.iter().find(|c| c.field.name == name);
+            match (col, &var) {
+                (Some(_), Some(_)) => {
+                    return err_help(
+                        span,
+                        format!("`{name}` is both a column and a variable"),
+                        "rename the variable so that it is clear which one you mean",
+                    );
+                }
+                (Some(c), None) => {
+                    let (ty, source) = (c.field.ty, c.source);
+                    rows.read(source);
+                    return Ok(value(ty, TKind::Column(source), line));
+                }
+                (None, Some(v)) if v.slot < rows.first_slot => {
+                    if !matches!(v.ty, Type::Value(_)) {
+                        return err_help(
+                            span,
+                            format!("`{name}` is a table"),
+                            "combine tables with `join`",
+                        );
+                    }
+                    let e = TExpr { ty: v.ty.clone(), kind: TKind::Local(v.slot), line };
+                    return Ok(TExpr {
+                        ty: v.ty.clone(),
+                        kind: TKind::Capture(rows.capture(e)),
+                        line,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if let Some(v) = var {
+            return Ok(TExpr { ty: v.ty, kind: TKind::Local(v.slot), line });
+        }
+        let vars = self.scopes.iter().flat_map(|s| s.keys()).map(String::as_str);
+        if self.in_kernel() {
+            let cols = &self.rows.as_ref().unwrap().cols;
+            let names = cols.iter().map(|c| c.field.name.as_str());
+            let help = no_column_help(name, cols, closest(name, names.chain(vars)));
+            let help = hints::value(name).map_or(help, str::to_string);
+            return err_help(span, format!("there is no column or variable `{name}`"), help);
+        }
+        let message = format!("there is no variable `{name}`");
+        match (hints::value(name), closest(name, vars)) {
+            (Some(hint), _) => err_help(span, message, hint),
+            (None, Some(s)) => err_help(span, message, format!("did you mean `{s}`?")),
+            (None, None) => err(span, message),
+        }
+    }
+
+    fn call(&mut self, name: &Name, args: &[Expr], span: Span, line: usize) -> Result<TExpr> {
+        if name.text == "print" {
+            if self.in_kernel() {
+                return err_help(
+                    span,
+                    "`print` cannot be used inside a pipeline",
+                    "use `|> show` to print a table",
+                );
+            }
+            if let Some(f) = self.current {
+                self.prints[f] = true;
+            }
+            let mut out = Vec::new();
+            for a in args {
+                let t = self.expr(a, true)?;
+                match t.ty {
+                    Type::Value(_) => out.push(t),
+                    Type::Table(_) => {
+                        return err_help(
+                            a.span,
+                            "`print` prints values",
+                            "print a table with `|> show`",
+                        );
+                    }
+                    Type::Missing => out.push(self.coerce(t, STR.maybe(), a.span, "")?),
+                    _ => return err(a.span, "this does not give a value"),
+                }
+            }
+            return Ok(TExpr { ty: Type::Unit, kind: TKind::Print(out), line });
+        }
+        if let Some(&id) = self.sigs.get(&name.text) {
+            let f = &self.funcs[id];
+            if args.len() != f.params.len() {
+                return err(
+                    span,
+                    format!(
+                        "`{}` takes {} arguments, but got {}",
+                        name.text,
+                        f.params.len(),
+                        args.len()
+                    ),
+                );
+            }
+            if f.on_tables() {
+                if self.rows.is_some() {
+                    return err_help(
+                        span,
+                        format!("`{}` works with whole tables, not inside a step", name.text),
+                        "call it first, and store the result with `let`",
+                    );
+                }
+                self.tables_allowed(span)?;
+            }
+            if self.in_kernel() {
+                self.kernel_calls.push((id, span));
+            }
+            if let Some(c) = self.current {
+                self.calls[c].push(id);
+            }
+            let mut out = Vec::new();
+            let mut tables = Vec::new();
+            for (a, (p, shape)) in args.iter().zip(&f.params) {
+                let what = format!("`{}`", p.text);
+                let Shape::Value(ty) = shape else {
+                    let t = self.expr(a, true)?;
+                    let Type::Table(schema) = &t.ty else {
+                        return err(a.span, format!("{what} must be a table"));
+                    };
+                    tables.push(schema.clone());
+                    out.push(t);
+                    continue;
+                };
+                out.push(self.want(a, *ty, &what)?);
+            }
+            if f.on_tables() {
+                let (id, ty) = self.copy(id, tables, span)?;
+                return Ok(TExpr { ty, kind: TKind::Call(id, out), line });
+            }
+            let ty = match f.ret {
+                Some(Shape::Value(ty)) => Type::Value(ty),
+                _ => Type::Unit,
+            };
+            return Ok(TExpr { ty, kind: TKind::Call(id, out), line });
+        }
+        let versions: Vec<_> = functions::all().filter(|f| f.name == name.text).collect();
+        if versions.is_empty() {
+            let message = format!("there is no function `{}`", name.text);
+            if aggregates::all().any(|a| a.name == name.text) {
+                return err_help(
+                    span,
+                    format!("`{}` summarizes many rows, so it cannot be used here", name.text),
+                    format!(
+                        "use it in `group`, `summarize` or `compute`, such as `|> compute {}(...)`",
+                        name.text
+                    ),
+                );
+            }
+            let names =
+                functions::all().map(|f| f.name).chain(self.sigs.keys().map(String::as_str));
+            return match (closest(&name.text, names), hints::function(&name.text)) {
+                (_, Some(hint)) => err_help(name.span, message, hint),
+                (Some(s), None) => err_help(name.span, message, format!("did you mean `{s}`?")),
+                (None, None) => {
+                    err_help(name.span, message, "`quartile functions` lists the built-in ones")
+                }
+            };
+        }
+        let mut typed = Vec::new();
+        for a in args {
+            typed.push(self.expr(a, true)?);
+        }
+        let fits = |f: &&&functions::Function, exact: bool| {
+            let (params, _) = f.code.signature();
+            params.len() == typed.len()
+                && params.iter().zip(&typed).all(|(p, t)| match t.ty {
+                    Type::Value(t) => {
+                        t.base == p.base || !exact && t.base == Base::Int && p.base == Base::Float
+                    }
+                    _ => false,
+                })
+        };
+        let found = versions
+            .iter()
+            .find(|f| fits(f, true))
+            .or_else(|| versions.iter().find(|f| fits(f, false)));
+        let Some(f) = found else {
+            let forms: Vec<String> = versions
+                .iter()
+                .map(|f| {
+                    let params: Vec<String> =
+                        f.code.signature().0.iter().map(Ty::to_string).collect();
+                    format!("{}({})", f.name, params.join(", "))
+                })
+                .collect();
+            return err_help(
+                span,
+                format!("`{}` does not take these arguments", name.text),
+                format!("it is used as {}", forms.join(" or ")),
+            );
+        };
+        let (params, ret) = f.code.signature();
+        let mut out = Vec::new();
+        for ((t, a), p) in typed.into_iter().zip(args).zip(params) {
+            out.push(self.coerce(t, *p, a.span, "this argument")?);
+        }
+        Ok(value(ret, TKind::Builtin(f, out), line))
+    }
+
+    // Pipelines.
+
+    fn pipe(&mut self, source: &Expr, steps: &[Step], line: usize) -> Result<TExpr> {
+        let from = self.expr(source, true)?;
+        let Type::Table(schema) = from.ty.clone() else {
+            return err(source.span, "a pipeline starts from a table");
+        };
+        self.rows = Some(Rows {
+            cols: inputs(&schema),
+            captures: Vec::new(),
+            reads: Vec::new(),
+            first_slot: self.slots,
+            active: false,
+        });
+        let result = self.steps(steps, schema);
+        let rows = self.rows.take().unwrap();
+        let (plan_steps, ty) = result?;
+        self.plans.push(Plan { steps: plan_steps, line, unused: false });
+        let kind = TKind::Run {
+            plan: self.plans.len() - 1,
+            source: Box::new(from),
+            captures: rows.captures,
+        };
+        Ok(TExpr { ty, kind, line })
+    }
+
+    fn cols(&mut self) -> &mut Vec<Col> {
+        &mut self.rows.as_mut().unwrap().cols
+    }
+
+    /// The position of a column among the current ones.
+    fn col(&self, name: &Name) -> Result<usize> {
+        let cols = &self.rows.as_ref().unwrap().cols;
+        match cols.iter().position(|c| c.field.name == name.text) {
+            Some(i) => Ok(i),
+            None => {
+                let near = closest(&name.text, cols.iter().map(|c| c.field.name.as_str()));
+                let help = no_column_help(&name.text, cols, near);
+                err_help(name.span, format!("there is no column `{}`", name.text), help)
+            }
+        }
+    }
+
+    fn row_expr(&mut self, f: impl FnOnce(&mut Self) -> Result<TExpr>) -> Result<TExpr> {
+        self.rows.as_mut().unwrap().active = true;
+        let loops = std::mem::take(&mut self.loops);
+        let out = f(self);
+        self.loops = loops;
+        self.rows.as_mut().unwrap().active = false;
+        out
+    }
+
+    fn steps(&mut self, steps: &[Step], schema: Arc<Schema>) -> Result<(Vec<PlanStep>, Type)> {
+        let mut out: Vec<PlanStep> = Vec::new();
+        // The kernel being built: row-by-row steps are added to it until a
+        // step needs the whole table.
+        let mut kernel = Building { inputs: schema.len(), ..Default::default() };
+        for (i, step) in steps.iter().enumerate() {
+            let line = self.line(step.span);
+            match &step.kind {
+                StepKind::Where(e) => {
+                    let cond = self.row_expr(|c| c.want(e, BOOL, "`where`"))?;
+                    kernel.filter(cond, format!("where {}", &self.src[e.span.start..e.span.end]));
+                }
+                StepKind::Derive(cols) => {
+                    for (name, e) in cols {
+                        let t = self.row_expr(|c| c.expr(e, true))?;
+                        let ty = match t.ty {
+                            Type::Value(ty) => ty,
+                            Type::Missing => {
+                                return err(
+                                    e.span,
+                                    "`missing` alone does not say which type it is",
+                                );
+                            }
+                            _ => return err(e.span, "this does not give a value"),
+                        };
+                        let source = kernel.derive(t);
+                        let col = Col {
+                            field: Field { name: name.text.clone(), ty, seen: None },
+                            source,
+                        };
+                        let cols = self.cols();
+                        match cols.iter_mut().find(|c| c.field.name == name.text) {
+                            Some(old) => *old = col,
+                            None => cols.push(col),
+                        }
+                    }
+                }
+                StepKind::Select(names) => {
+                    let mut keep: Vec<Col> = Vec::new();
+                    for n in names {
+                        let i = self.col(n)?;
+                        if keep.iter().any(|c| c.field.name == n.text) {
+                            return err(n.span, format!("`{}` is selected twice", n.text));
+                        }
+                        keep.push(self.cols()[i].clone());
+                    }
+                    *self.cols() = keep;
+                    kernel.changed = true;
+                }
+                StepKind::Drop(names) => {
+                    for n in names {
+                        let i = self.col(n)?;
+                        self.cols().remove(i);
+                    }
+                    if self.cols().is_empty() {
+                        return err(step.span, "this would leave no columns");
+                    }
+                    kernel.changed = true;
+                }
+                StepKind::DropMissing(names) => {
+                    for n in names {
+                        let i = self.col(n)?;
+                        let col = &mut self.cols()[i];
+                        let e = value(col.field.ty, TKind::Column(col.source), line);
+                        col.field.ty = col.field.ty.sure();
+                        col.field.seen = None;
+                        if matches!(e.ty, Type::Value(t) if t.maybe) {
+                            let source = col.source;
+                            self.rows.as_mut().unwrap().read(source);
+                            let cond = value(BOOL, TKind::IsMissing(Box::new(e), true), line);
+                            kernel.filter(cond, format!("drop missing {}", n.text));
+                        }
+                    }
+                    kernel.changed = true;
+                }
+                StepKind::Rename(pairs) => {
+                    for (new, old) in pairs {
+                        let i = self.col(old)?;
+                        if self.cols().iter().any(|c| c.field.name == new.text) {
+                            return err(
+                                new.span,
+                                format!("there already is a column `{}`", new.text),
+                            );
+                        }
+                        self.cols()[i].field.name = new.text.clone();
+                    }
+                    kernel.changed = true;
+                }
+                StepKind::Sort(keys) => {
+                    let mut by = Vec::new();
+                    for (n, descending) in keys {
+                        by.push((self.col(n)?, *descending));
+                    }
+                    self.flush(&mut kernel, &mut out);
+                    out.push(PlanStep::Sort(by));
+                }
+                StepKind::Take(n) => {
+                    let e = self.outside(n)?;
+                    let e = self.coerce(e, INT, n.span, "`take`")?;
+                    self.flush(&mut kernel, &mut out);
+                    out.push(PlanStep::Take { capture: self.rows.as_mut().unwrap().capture(e) });
+                }
+                StepKind::Group(keys, aggs) => {
+                    let mut kept: Vec<Col> = Vec::new();
+                    for n in keys {
+                        let i = self.col(n)?;
+                        let col = self.cols()[i].clone();
+                        if col.field.ty.base == Base::Float {
+                            return err_help(
+                                n.span,
+                                format!(
+                                    "`{}` is a float, so equal-looking values may not group together",
+                                    n.text
+                                ),
+                                format!(
+                                    "turn it into whole numbers first, such as `derive g = round({})`",
+                                    n.text
+                                ),
+                            );
+                        }
+                        if kept.iter().any(|c| c.field.name == n.text) {
+                            return err(n.span, format!("`{}` is listed twice", n.text));
+                        }
+                        kept.push(col);
+                    }
+                    let mut schema: Schema = kept.iter().map(|c| c.field.clone()).collect();
+                    let mut calls = Vec::new();
+                    for (name, agg) in aggs {
+                        if schema.iter().any(|f| f.name == name.text) {
+                            return err(
+                                name.span,
+                                format!("there already is a column `{}`", name.text),
+                            );
+                        }
+                        let (call, ty) = self.agg(agg, &mut kernel, &mut kept)?;
+                        schema.push(Field { name: name.text.clone(), ty, seen: None });
+                        calls.push(call);
+                    }
+                    *self.cols() = kept;
+                    kernel.changed = true;
+                    self.flush(&mut kernel, &mut out);
+                    let schema = Arc::new(schema);
+                    self.restart(&mut kernel, &schema);
+                    out.push(PlanStep::Group { keys: keys.len(), aggs: calls, schema });
+                }
+                StepKind::Compute(agg) => {
+                    if i + 1 < steps.len() {
+                        return err(
+                            steps[i + 1].span,
+                            "`compute` gives a single value, so it must come last",
+                        );
+                    }
+                    let mut kept = Vec::new();
+                    let (call, ty) = self.agg(agg, &mut kernel, &mut kept)?;
+                    *self.cols() = kept;
+                    kernel.changed = true;
+                    self.flush(&mut kernel, &mut out);
+                    out.push(PlanStep::Compute(call));
+                    return Ok((out, Type::Value(ty)));
+                }
+                StepKind::Join(kind, name, keys) => {
+                    let right = match self.lookup(&name.text) {
+                        Some(Var { ty: Type::Table(schema), slot, .. }) => (schema, slot),
+                        _ => {
+                            return err_help(
+                                name.span,
+                                format!("there is no table `{}`", name.text),
+                                "load it first, such as `let cities = load \"cities.csv\"`",
+                            );
+                        }
+                    };
+                    let (schema, slot) = right;
+                    let right_cols = inputs(&schema);
+                    let (mut on_left, mut on_right) = (Vec::new(), Vec::new());
+                    for n in keys {
+                        let l = self.col(n)?;
+                        let Some(r) = schema.iter().position(|f| f.name == n.text) else {
+                            let near = closest(&n.text, schema.iter().map(|f| f.name.as_str()));
+                            return err_help(
+                                n.span,
+                                format!("`{}` has no column `{}`", name.text, n.text),
+                                no_column_help(&n.text, &right_cols, near),
+                            );
+                        };
+                        let (lt, rt) = (self.cols()[l].field.ty, schema[r].ty);
+                        if lt.base != rt.base {
+                            return err(
+                                n.span,
+                                format!(
+                                    "`{}` is {lt} on the left and {rt} in `{}`",
+                                    n.text, name.text
+                                ),
+                            );
+                        }
+                        if lt.base == Base::Float {
+                            return err(
+                                n.span,
+                                "tables cannot be joined on a float, because floats are not exact",
+                            );
+                        }
+                        if lt.maybe || rt.maybe {
+                            let side =
+                                if lt.maybe { "on the left" } else { "in the table being joined" };
+                            return err_help(
+                                n.span,
+                                format!("`{}` may be missing {side}", n.text),
+                                format!(
+                                    "remove those rows first with `|> drop missing {}`",
+                                    n.text
+                                ),
+                            );
+                        }
+                        on_left.push(l);
+                        on_right.push(r);
+                    }
+                    self.flush(&mut kernel, &mut out);
+                    let mut fields: Schema = self.cols().iter().map(|c| c.field.clone()).collect();
+                    let mut take = Vec::new();
+                    for (i, f) in schema.iter().enumerate().filter(|(i, _)| !on_right.contains(i)) {
+                        if fields.iter().any(|g| g.name == f.name) {
+                            return err_help(
+                                step.span,
+                                format!("both tables have a column `{}`", f.name),
+                                format!("rename one first, such as `|> rename {0}2 = {0}`", f.name),
+                            );
+                        }
+                        let ty = if *kind == JoinKind::Left { f.ty.maybe() } else { f.ty };
+                        fields.push(Field { name: f.name.clone(), ty, seen: None });
+                        take.push(i);
+                    }
+                    let fields = Arc::new(fields);
+                    let table = TExpr { ty: Type::Table(schema), kind: TKind::Local(slot), line };
+                    let capture = self.rows.as_mut().unwrap().capture(table);
+                    self.restart(&mut kernel, &fields);
+                    out.push(PlanStep::Join {
+                        kind: *kind,
+                        capture,
+                        left: on_left,
+                        right: on_right,
+                        take,
+                        schema: fields,
+                        label: self.src[step.span.start..step.span.end].to_string(),
+                    });
+                }
+                StepKind::Stat(stat, names) => {
+                    let mut kept: Vec<Col> = Vec::new();
+                    for (i, n) in names.iter().enumerate() {
+                        let at = self.col(n)?;
+                        let col = self.cols()[at].clone();
+                        if kept.iter().any(|c| c.field.name == n.text) {
+                            return err(n.span, format!("`{}` is listed twice", n.text));
+                        }
+                        self.fits_stat(*stat, *stat == Stat::Compare && i == 1, n, &col.field)?;
+                        kept.push(col);
+                    }
+                    let inputs: Schema = kept.iter().map(|c| c.field.clone()).collect();
+                    let schema = Arc::new(stat.schema(&inputs));
+                    for (i, f) in schema.iter().enumerate() {
+                        if schema[..i].iter().any(|g| g.name == f.name) {
+                            return err_help(
+                                step.span,
+                                format!("the result has a column `{}` of its own", f.name),
+                                format!(
+                                    "rename yours first, such as `|> rename {0}2 = {0}`",
+                                    f.name
+                                ),
+                            );
+                        }
+                    }
+                    *self.cols() = kept;
+                    kernel.changed = true;
+                    self.flush(&mut kernel, &mut out);
+                    self.restart(&mut kernel, &schema);
+                    out.push(PlanStep::Stat(*stat, schema));
+                }
+                StepKind::Chart(chart, names, file) => {
+                    if let Some(next) = steps.get(i + 1) {
+                        return err(next.span, "a chart gives no table, so it must come last");
+                    }
+                    let mut kept: Vec<Col> = Vec::new();
+                    for (i, n) in names.iter().enumerate() {
+                        let at = self.col(n)?;
+                        self.fits_chart(*chart, i == 0, n)?;
+                        kept.push(self.cols()[at].clone());
+                    }
+                    let file = match file {
+                        Some(f) if !f.to_lowercase().ends_with(".svg") => {
+                            return err_help(
+                                step.span,
+                                "charts are saved as SVG images",
+                                "end the file name in `.svg`",
+                            );
+                        }
+                        Some(f) => Some(self.dir.join(f).to_string_lossy().into_owned()),
+                        None => None,
+                    };
+                    *self.cols() = kept;
+                    kernel.changed = true;
+                    self.flush(&mut kernel, &mut out);
+                    out.push(PlanStep::Chart(*chart, file));
+                    return Ok((out, Type::Unit));
+                }
+                StepKind::Show => {
+                    self.flush(&mut kernel, &mut out);
+                    out.push(PlanStep::Show);
+                }
+                StepKind::Save(file) => {
+                    self.flush(&mut kernel, &mut out);
+                    out.push(PlanStep::Save(self.dir.join(file).to_string_lossy().into_owned()));
+                }
+            }
+        }
+        self.flush(&mut kernel, &mut out);
+        let schema = self.cols().iter().map(|c| c.field.clone()).collect();
+        Ok((out, Type::Table(Arc::new(schema))))
+    }
+
+    /// Statistics take numbers that are there, and `compare` also a group.
+    fn fits_stat(&self, stat: Stat, is_group: bool, name: &Name, field: &Field) -> Result<()> {
+        let (n, ty, step) = (&name.text, field.ty, stat.name());
+        if ty.maybe {
+            return err_help(
+                name.span,
+                format!("`{n}` may be missing here"),
+                format!("remove those rows first with `|> drop missing {n}`"),
+            );
+        }
+        if is_group && ty.base == Base::Float {
+            return err_help(
+                name.span,
+                format!("`{n}` is a float, so it does not say which group a row is in"),
+                format!("make groups first, such as `|> derive large = {n} > 10`"),
+            );
+        }
+        if !is_group && matches!(ty.base, Base::Str | Base::Date) {
+            return err_help(
+                name.span,
+                format!("`{step}` needs a number, but `{n}` is {ty}"),
+                match ty.base {
+                    Base::Str => {
+                        format!("turn it into yes or no, such as `|> derive is_a = {n} == \"a\"`")
+                    }
+                    _ => format!("turn it into days, such as `|> derive days = {n} - @2026-01-01`"),
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// Charts take numbers that are there. Bars can have any name, and a plot
+    /// can run over dates.
+    fn fits_chart(&self, chart: Chart, is_first: bool, name: &Name) -> Result<()> {
+        let ty = self.rows.as_ref().unwrap().cols[self.col(name)?].field.ty;
+        if chart == Chart::Bars && !is_first {
+            return Ok(());
+        }
+        let n = &name.text;
+        if matches!(ty.base, Base::Str | Base::Bool) || is_first && ty.base == Base::Date {
+            return err_help(
+                name.span,
+                format!("`{}` needs a number, but `{n}` is {ty}", chart.name()),
+                format!(
+                    "count its values first, such as `|> group {n} {{ rows = count() }} |> bars rows by {n}`"
+                ),
+            );
+        }
+        if ty.maybe {
+            return err_help(
+                name.span,
+                format!("`{n}` may be missing here"),
+                format!("remove those rows first with `|> drop missing {n}`"),
+            );
+        }
+        Ok(())
+    }
+
+    /// Checks an expression of a step that does not look at rows.
+    fn outside(&mut self, e: &Expr) -> Result<TExpr> {
+        let rows = self.rows.take();
+        let out = self.expr(e, true);
+        self.rows = rows;
+        out
+    }
+
+    fn agg(
+        &mut self,
+        agg: &Agg,
+        kernel: &mut Building,
+        kept: &mut Vec<Col>,
+    ) -> Result<(AggCall, Ty)> {
+        let name = &agg.func.text;
+        let Some(a) = aggregates::all().find(|a| a.name == name) else {
+            let near = closest(name, aggregates::all().map(|a| a.name));
+            let help = match (hints::aggregate(name), near) {
+                (Some(hint), _) => hint.to_string(),
+                (None, Some(s)) => format!("did you mean `{s}`?"),
+                (None, None) => {
+                    let names: Vec<&str> = aggregates::all().map(|a| a.name).collect();
+                    format!("the aggregates are {}", names.join(", "))
+                }
+            };
+            return err_help(agg.func.span, format!("there is no aggregate `{name}`"), help);
+        };
+        let Some(arg) = &agg.arg else {
+            if a.name != "count" {
+                return err_help(
+                    agg.span,
+                    format!("`{name}` needs a column"),
+                    format!("write `{name}(column)`"),
+                );
+            }
+            let k = &a.kinds[0];
+            return Ok((AggCall { start: k.start, input: None, name: a.name }, k.output));
+        };
+        if a.name == "count" {
+            return err_help(
+                agg.span,
+                "`count` counts rows, so it takes no column",
+                "write `count()`; to leave rows out, add a `where` step first",
+            );
+        }
+        let e = self.row_expr(|c| c.expr(arg, true))?;
+        let Type::Value(ty) = e.ty else { return err(arg.span, "this does not give a value") };
+        if ty.maybe {
+            return self.may_be_missing(&e, arg.span);
+        }
+        let find = |base: Base| a.kinds.iter().find(|k: &&Kind| k.input.base == base);
+        let kind = find(ty.base).or_else(|| find(Base::Float).filter(|_| ty.base == Base::Int));
+        let Some(kind) = kind else {
+            return err(arg.span, format!("`{name}` does not work on {ty}"));
+        };
+        let e = self.coerce(e, kind.input, arg.span, "this")?;
+        // A plain column is used as it is, anything else is computed first.
+        let source = match e.kind {
+            TKind::Column(s) => s,
+            _ => kernel.derive(e),
+        };
+        let input = kept.iter().position(|c| c.source == source).unwrap_or_else(|| {
+            let field = Field { name: String::new(), ty: kind.input, seen: None };
+            kept.push(Col { field, source });
+            kept.len() - 1
+        });
+        Ok((AggCall { start: kind.start, input: Some(input), name: a.name }, kind.output))
+    }
+
+    /// Ends the kernel being built, so that the current columns become a table.
+    fn flush(&mut self, kernel: &mut Building, out: &mut Vec<PlanStep>) {
+        let schema: Arc<Schema> = Arc::new(self.cols().iter().map(|c| c.field.clone()).collect());
+        if kernel.changed {
+            let rows = self.rows.as_mut().unwrap();
+            for i in 0..rows.cols.len() {
+                rows.read(rows.cols[i].source);
+            }
+            let reads = std::mem::take(&mut rows.reads);
+            out.push(PlanStep::Kernel(Kernel {
+                reads,
+                inputs: kernel.inputs,
+                stages: std::mem::take(&mut kernel.stages),
+                outputs: self.cols().iter().map(|c| c.source).collect(),
+                schema: schema.clone(),
+                filters: std::mem::take(&mut kernel.filters),
+            }));
+        }
+        self.restart(kernel, &schema);
+    }
+
+    fn restart(&mut self, kernel: &mut Building, schema: &Schema) {
+        *self.cols() = inputs(schema);
+        self.rows.as_mut().unwrap().reads.clear();
+        *kernel = Building { inputs: schema.len(), ..Default::default() };
+    }
+}
+
+impl Rows {
+    fn read(&mut self, source: Source) {
+        if let Source::Input(i) = source
+            && !self.reads.contains(&i)
+        {
+            self.reads.push(i);
+        }
+    }
+
+    fn capture(&mut self, e: TExpr) -> usize {
+        let slot = |e: &TExpr| if let TKind::Local(s) = e.kind { Some(s) } else { None };
+        let same = self.captures.iter().position(|c| slot(c).is_some() && slot(c) == slot(&e));
+        same.unwrap_or_else(|| {
+            self.captures.push(e);
+            self.captures.len() - 1
+        })
+    }
+}
+
+#[derive(Default)]
+struct Building {
+    inputs: usize,
+    stages: Vec<Stage>,
+    filters: Vec<String>,
+    derived: usize,
+    changed: bool,
+}
+
+impl Building {
+    fn filter(&mut self, cond: TExpr, label: String) {
+        self.stages.push(Stage::Where(cond));
+        self.filters.push(label);
+        self.changed = true;
+    }
+    fn derive(&mut self, e: TExpr) -> Source {
+        self.stages.push(Stage::Derive(self.derived, e));
+        self.derived += 1;
+        self.changed = true;
+        Source::Derived(self.derived - 1)
+    }
+}
+
+fn inputs(schema: &Schema) -> Vec<Col> {
+    let col = |(i, f): (usize, &Field)| Col { field: f.clone(), source: Source::Input(i) };
+    schema.iter().enumerate().map(col).collect()
+}
+
+fn no_column_help(name: &str, cols: &[Col], near: Option<&str>) -> String {
+    if let Some(s) = near {
+        let plain = s.chars().all(|c| c.is_alphanumeric() || c == '_');
+        return if plain {
+            format!("did you mean `{s}`?")
+        } else {
+            format!("did you mean \"{s}\"? Write it in backquotes")
+        };
+    }
+    // `first` for a column called `first name` is too far away to be a typo.
+    if let Some(c) =
+        cols.iter().find(|c| c.field.name.contains(' ') && c.field.name.starts_with(name))
+    {
+        return format!("a name with spaces goes in backquotes: `{}`", c.field.name);
+    }
+    let names: Vec<&str> = cols.iter().take(12).map(|c| c.field.name.as_str()).collect();
+    let more =
+        if cols.len() > 12 { format!(" and {} more", cols.len() - 12) } else { String::new() };
+    format!("the columns are {}{more}", names.join(", "))
+}

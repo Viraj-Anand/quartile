@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Quartile playground</title>
+<meta name="description" content="Try Quartile, a language for data that checks your script against your real data before running it.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><g fill='%230b7a75'><rect x='1' y='9' width='3' height='6'/><rect x='5' y='6' width='3' height='9'/><rect x='9' y='3' width='3' height='12'/><rect x='13' y='1' width='2' height='14' fill='%23e07a1f'/></g></svg>">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Quartile</h1>
+  <p>A language for data that checks your script against your data before it runs.</p>
+  <nav>
+    <a href="learn.html">Learn</a>
+    <a href="https://github.com/yigit-art/quartile/blob/main/docs/guide.md">Guide</a>
+    <a href="https://github.com/yigit-art/quartile">GitHub</a>
+  </nav>
+</header>
+<div class="bar">
+  <button id="run" class="main" title="Ctrl+Enter">Run</button>
+  <button id="test">Run tests</button>
+  <button id="inspect" title="Show what is in the open data file and what looks wrong with it">Inspect data</button>
+  <label class="check"><input type="checkbox" id="trace"> Show where rows go</label>
+  <span class="space"></span>
+  <label>Example <select id="example"></select></label>
+  <button id="share">Copy link</button>
+</div>
+<main>
+  <section class="edit">
+    <div class="tabs">
+      <div id="tabs" role="tablist"></div>
+      <label class="add">Add file<input type="file" id="file" accept=".csv,.tsv,.txt,.json,.jsonl" multiple></label>
+    </div>
+    <div class="editor">
+      <pre id="paint" aria-hidden="true"></pre>
+      <textarea id="text" aria-label="Editor" spellcheck="false" autocapitalize="off" autocomplete="off" wrap="off"></textarea>
+    </div>
+  </section>
+  <section class="result">
+    <pre id="output" role="status" aria-live="polite">Loading…</pre>
+    <div id="saved"></div>
+  </section>
+</main>
+<footer>Everything runs in your browser. Files you add are not sent anywhere. The page interprets scripts; the installed version compiles them and is much faster.</footer>
+<script type="module" src="page.js"></script>
+</body>
+</html>

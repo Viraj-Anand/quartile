@@ -1,0 +1,4 @@
+ok    tables in tests
+FAIL  this one fails
+      line 7: assert (t |> compute mean(x)) == 2.0
+1 passed, 1 failed

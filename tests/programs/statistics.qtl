@@ -1,0 +1,19 @@
+# What goes together, what explains what, and whether two groups differ.
+let visitors = load "../data/visitors.csv"
+
+visitors |> correlate seconds, pages, bought |> show
+visitors |> regress seconds on pages |> show
+visitors
+    |> derive is_b = variant == "B"
+    |> regress seconds on pages, is_b
+    |> select term, estimate, low, high
+    |> show
+visitors |> compare seconds by variant |> show
+visitors |> where pages > 2 |> compare bought by variant |> show
+
+# A single row per group has a mean, but nothing to test.
+table { x = [1, 2], g = ["a", "b"] } |> compare x by g |> show
+# A column that never changes goes together with nothing.
+table { x = [1, 2, 3], y = [5, 5, 5] } |> correlate x, y |> show
+# An exact line has no error.
+table { x = [1, 2, 3, 4], y = [3, 5, 7, 9] } |> regress y on x |> show

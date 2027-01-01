@@ -1,0 +1,6 @@
+error: `age` may be missing here
+ --> tests/errors/missing.qtl:2:14
+  |
+2 |     |> where age > 30
+  |              ^^^
+  = help: 1 of 5 rows have no `age`; give a replacement with `age ?? ...`, or remove those rows first with `|> drop missing age`

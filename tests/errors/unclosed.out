@@ -1,0 +1,5 @@
+error: this text is missing its closing quote
+ --> tests/errors/unclosed.qtl:1:7
+  |
+1 | print("hello)
+  |       ^^^^^^^

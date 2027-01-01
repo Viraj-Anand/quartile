@@ -1,0 +1,471 @@
+//! Reading and writing Parquet files.
+//!
+//! A file consists of row groups. They are read on all cores, and they are
+//! the batches of a file that is too large for memory.
+use crate::date;
+use crate::parallel;
+use crate::table::{Column, Table};
+use crate::text;
+use crate::types::*;
+use parquet::basic::{
+    Compression, ConvertedType, LogicalType, Repetition, TimeUnit, Type as Physical,
+};
+use parquet::column::reader::{ColumnReader, ColumnReaderImpl};
+use parquet::data_type::{
+    BoolType, ByteArray, ByteArrayType, DataType, DoubleType, Int32Type, Int64Type,
+};
+use parquet::errors::ParquetError;
+use parquet::file::properties::WriterProperties;
+use parquet::file::reader::{FileReader, SerializedFileReader};
+use parquet::file::writer::SerializedFileWriter;
+use parquet::schema::types::{ColumnDescriptor, Type as Node};
+use std::fs::File;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// How the values of a column are stored.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Bool,
+    Int,
+    Unsigned32,
+    Unsigned64,
+    Float,
+    /// Whole numbers that are divided by a power of ten.
+    Decimal(i32),
+    Date,
+    /// So many of these are a second.
+    Time(i64),
+    Text,
+}
+
+impl Kind {
+    fn of(column: &ColumnDescriptor) -> Result<Kind, String> {
+        let name = &column.path().parts()[0];
+        let cannot = |what: &str| {
+            Err(format!("column `{name}` holds {what}, which Quartile cannot read yet"))
+        };
+        if column.max_rep_level() > 0 || column.path().parts().len() > 1 {
+            return cannot("lists or groups");
+        }
+        let (old, physical) = (column.converted_type(), column.physical_type());
+        Ok(match (column.logical_type_ref(), old, physical) {
+            (_, _, Physical::INT96) => Kind::Time(1_000_000),
+            (Some(LogicalType::Time(_)), ..)
+            | (_, ConvertedType::TIME_MILLIS | ConvertedType::TIME_MICROS, _) => {
+                return cannot("times of day");
+            }
+            (Some(LogicalType::Timestamp(t)), ..) => Kind::Time(match t.unit {
+                TimeUnit::MILLIS => 1000,
+                TimeUnit::MICROS => 1_000_000,
+                TimeUnit::NANOS => 1_000_000_000,
+            }),
+            (_, ConvertedType::TIMESTAMP_MILLIS, _) => Kind::Time(1000),
+            (_, ConvertedType::TIMESTAMP_MICROS, _) => Kind::Time(1_000_000),
+            (Some(LogicalType::Decimal(d)), ..) => Kind::Decimal(d.scale),
+            (_, ConvertedType::DECIMAL, _) => Kind::Decimal(column.type_scale()),
+            (Some(LogicalType::Date), ..) | (_, ConvertedType::DATE, _) => Kind::Date,
+            (_, ConvertedType::UINT_64, _) => Kind::Unsigned64,
+            (_, ConvertedType::UINT_32, _) => Kind::Unsigned32,
+            (Some(LogicalType::Integer(i)), _, Physical::INT64) if !i.is_signed => Kind::Unsigned64,
+            (Some(LogicalType::Integer(i)), _, Physical::INT32) if !i.is_signed => Kind::Unsigned32,
+            (_, _, Physical::BOOLEAN) => Kind::Bool,
+            (_, _, Physical::INT32 | Physical::INT64) => Kind::Int,
+            (_, _, Physical::FLOAT | Physical::DOUBLE) => Kind::Float,
+            (_, _, Physical::BYTE_ARRAY) => Kind::Text,
+            (_, _, Physical::FIXED_LEN_BYTE_ARRAY) => return cannot("raw bytes"),
+        })
+    }
+}
+
+/// A column of a row group. Times are in microseconds, because only the whole
+/// column shows whether they are just dates.
+struct Part {
+    values: Vec<i64>,
+    missing: usize,
+    only_dates: bool,
+}
+
+const DAY: i64 = 86_400_000_000;
+
+pub fn time_text(micros: i64) -> String {
+    let (day, rest) = (micros.div_euclid(DAY), micros.rem_euclid(DAY));
+    let seconds = rest / 1_000_000;
+    let clock = format!("{:02}:{:02}:{:02}", seconds / 3600, seconds / 60 % 60, seconds % 60);
+    let part = match rest % 1_000_000 {
+        0 => String::new(),
+        micros => format!(".{micros:06}").trim_end_matches('0').to_string(),
+    };
+    format!("{} {clock}{part}", date::text(day))
+}
+
+impl Part {
+    fn finish(self, kind: Kind, base: Base) -> Vec<i64> {
+        if !matches!(kind, Kind::Time(_)) {
+            return self.values;
+        }
+        let convert = |v: i64| match (v, base) {
+            (MISSING, _) => MISSING,
+            (_, Base::Date) => v.div_euclid(DAY),
+            _ => text::intern(&time_text(v)),
+        };
+        self.values.into_iter().map(convert).collect()
+    }
+}
+
+/// The values of a column that are there, and for each row whether it has one.
+fn raw<T: DataType>(
+    mut reader: ColumnReaderImpl<T>,
+    optional: bool,
+    rows: usize,
+) -> Result<(Vec<T::T>, Vec<i16>), ParquetError> {
+    let (mut values, mut levels) = (Vec::with_capacity(rows), Vec::new());
+    let mut read = 0;
+    while read < rows {
+        let (n, ..) =
+            reader.read_records(rows - read, optional.then_some(&mut levels), None, &mut values)?;
+        if n == 0 {
+            return Err(ParquetError::General("a column is shorter than its row group".into()));
+        }
+        read += n;
+    }
+    Ok((values, levels))
+}
+
+/// Puts missing values between the others.
+fn spread<T>(
+    (values, levels): (Vec<T>, Vec<i16>),
+    base: Base,
+    mut convert: impl FnMut(T) -> Result<i64, String>,
+) -> Result<Vec<i64>, String> {
+    let mut values = values.into_iter();
+    if levels.is_empty() {
+        return values.map(convert).collect();
+    }
+    let mut next = |level| match (level, &mut values) {
+        (0, _) => Ok(base.missing()),
+        (_, values) => convert(values.next().unwrap()),
+    };
+    levels.into_iter().map(&mut next).collect()
+}
+
+fn read_column(
+    reader: &SerializedFileReader<File>,
+    group: usize,
+    c: usize,
+    kind: Kind,
+) -> Result<Part, String> {
+    let descriptor = reader.metadata().file_metadata().schema_descr().column(c);
+    let name = descriptor.name();
+    let broken = |e: ParquetError| format!("cannot read column `{name}`: {e}");
+    let group = reader.get_row_group(group).map_err(broken)?;
+    let rows = group.metadata().num_rows() as usize;
+    let optional = descriptor.max_def_level() > 0;
+    let whole = |v: i64| match v {
+        MISSING => Err(format!("column `{name}` holds the number {v}, which is too low")),
+        _ => Ok(v),
+    };
+    let float =
+        |v: f64| Ok(if v.is_nan() { Base::Float.missing() } else { (v + 0.0).to_bits() as i64 });
+    let number = |v: i64| match kind {
+        Kind::Decimal(scale) => float(v as f64 / 10f64.powi(scale)),
+        Kind::Unsigned64 if v < 0 => {
+            Err(format!("column `{name}` holds the number {}, which is too large", v as u64))
+        }
+        Kind::Unsigned32 => Ok(v as u32 as i64),
+        Kind::Date if !(date::FIRST..=date::LAST).contains(&v) => {
+            Err(format!("column `{name}` holds a date outside the years 1 to 9999"))
+        }
+        Kind::Time(per_second) => {
+            let micros = match per_second {
+                1000 => v.checked_mul(1000),
+                1_000_000 => Some(v),
+                _ => Some(v.div_euclid(1000)),
+            };
+            let fits = |v: &i64| (date::FIRST..=date::LAST).contains(&v.div_euclid(DAY));
+            micros
+                .filter(fits)
+                .ok_or_else(|| format!("column `{name}` holds a time outside the years 1 to 9999"))
+        }
+        _ => whole(v),
+    };
+    let base = base_of(kind, false);
+    let values = match group.get_column_reader(c).map_err(broken)? {
+        ColumnReader::BoolColumnReader(r) => {
+            spread(raw(r, optional, rows).map_err(broken)?, base, |v| Ok(v as i64))
+        }
+        ColumnReader::Int32ColumnReader(r) => {
+            spread(raw(r, optional, rows).map_err(broken)?, base, |v| number(v as i64))
+        }
+        ColumnReader::Int64ColumnReader(r) => {
+            spread(raw(r, optional, rows).map_err(broken)?, base, number)
+        }
+        ColumnReader::Int96ColumnReader(r) => {
+            spread(raw(r, optional, rows).map_err(broken)?, base, |v| number(v.to_micros()))
+        }
+        ColumnReader::FloatColumnReader(r) => {
+            spread(raw(r, optional, rows).map_err(broken)?, base, |v| float(v as f64))
+        }
+        ColumnReader::DoubleColumnReader(r) => {
+            spread(raw(r, optional, rows).map_err(broken)?, base, float)
+        }
+        ColumnReader::ByteArrayColumnReader(r) => {
+            let raw = raw(r, optional, rows).map_err(broken)?;
+            if let Kind::Decimal(scale) = kind {
+                spread(raw, base, |v| float(big(v.data(), scale)))
+            } else {
+                let (bytes, levels) = raw;
+                let texts = bytes
+                    .iter()
+                    .map(|v| std::str::from_utf8(v.data()))
+                    .collect::<Result<Vec<&str>, _>>()
+                    .map_err(|_| format!("column `{name}` holds bytes that are not text"))?;
+                let mut reader = text::Reader::default();
+                let ids = if reader.mostly_new(texts.iter().copied().take(1 << 13)) {
+                    text::intern_all(texts.iter().copied())
+                } else {
+                    texts.iter().map(|s| reader.intern(s)).collect()
+                };
+                spread((ids, levels), base, Ok)
+            }
+        }
+        ColumnReader::FixedLenByteArrayColumnReader(r) => {
+            let Kind::Decimal(scale) = kind else { unreachable!() };
+            spread(raw(r, optional, rows).map_err(broken)?, base, |v| float(big(v.data(), scale)))
+        }
+    }?;
+    let missing = values.iter().filter(|v| base.is_missing(**v)).count();
+    let only_dates = matches!(kind, Kind::Time(_))
+        && values.iter().all(|v| *v == MISSING || v.rem_euclid(DAY) == 0);
+    Ok(Part { values, missing, only_dates })
+}
+
+/// A decimal number stored as big-endian bytes.
+fn big(bytes: &[u8], scale: i32) -> f64 {
+    let first = bytes.first().map_or(0.0, |b| *b as i8 as f64);
+    bytes.iter().skip(1).fold(first, |v, b| v * 256.0 + *b as f64) / 10f64.powi(scale)
+}
+
+/// `only_dates` matters for times.
+fn base_of(kind: Kind, only_dates: bool) -> Base {
+    match kind {
+        Kind::Bool => Base::Bool,
+        Kind::Int | Kind::Unsigned32 | Kind::Unsigned64 => Base::Int,
+        Kind::Float | Kind::Decimal(_) => Base::Float,
+        Kind::Date => Base::Date,
+        Kind::Time(_) if only_dates => Base::Date,
+        Kind::Time(_) | Kind::Text => Base::Str,
+    }
+}
+
+fn reader(path: &Path) -> Result<SerializedFileReader<File>, String> {
+    let file = File::open(path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    SerializedFileReader::new(file).map_err(|e| format!("this is not a Parquet file: {e}"))
+}
+
+/// Reads these columns of these row groups; the result is in the same order.
+fn read_parts(path: &Path, kinds: &[Kind], jobs: &[(usize, usize)]) -> Result<Vec<Part>, String> {
+    if jobs.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Every thread opens the file for itself, because reading moves a file's
+    // position. Neighboring jobs go to different threads.
+    let threads = parallel::cores().min(jobs.len());
+    let done = parallel::each((0..threads).collect(), |t: usize| -> Result<Vec<Part>, String> {
+        let reader = reader(path)?;
+        jobs.iter()
+            .skip(t)
+            .step_by(threads)
+            .map(|(g, c)| read_column(&reader, *g, *c, kinds[*c]))
+            .collect()
+    });
+    let mut done: Vec<_> =
+        done.into_iter().map(|p| Ok(p?.into_iter())).collect::<Result<_, String>>()?;
+    Ok((0..jobs.len()).map(|i| done[i % threads].next().unwrap()).collect())
+}
+
+/// What the end of a file says about it.
+struct Outline {
+    names: Vec<String>,
+    kinds: Vec<Kind>,
+    groups: usize,
+    rows: usize,
+}
+
+fn outline(path: &Path) -> Result<Outline, String> {
+    let reader = reader(path)?;
+    let metadata = reader.metadata();
+    let columns = metadata.file_metadata().schema_descr().columns();
+    let kinds = columns.iter().map(|c| Kind::of(c)).collect::<Result<_, _>>()?;
+    let names: Vec<String> = columns.iter().map(|c| c.name().to_string()).collect();
+    if names.is_empty() {
+        return Err("the file has no columns".into());
+    }
+    if let Some((_, n)) = names.iter().enumerate().find(|(i, n)| names[..*i].contains(n)) {
+        return Err(format!("the file has two columns named `{n}`"));
+    }
+    let rows = metadata.file_metadata().num_rows() as usize;
+    Ok(Outline { names, kinds, groups: metadata.num_row_groups(), rows })
+}
+
+pub fn read(path: &Path) -> Result<Table, String> {
+    let file = outline(path)?;
+    let width = file.names.len();
+    let jobs: Vec<_> = (0..width).flat_map(|c| (0..file.groups).map(move |g| (g, c))).collect();
+    let mut parts = read_parts(path, &file.kinds, &jobs)?.into_iter();
+    let (mut schema, mut columns) = (Vec::new(), Vec::new());
+    for (name, kind) in file.names.into_iter().zip(file.kinds) {
+        let parts: Vec<Part> = parts.by_ref().take(file.groups).collect();
+        let base = base_of(kind, parts.iter().all(|p| p.only_dates));
+        let missing = parts.iter().map(|p| p.missing).sum();
+        let ty = Ty { base, maybe: missing > 0 };
+        schema.push(Field { name, ty, seen: Some((missing, file.rows)) });
+        let mut parts: Vec<Vec<i64>> = parts.into_iter().map(|p| p.finish(kind, base)).collect();
+        columns.push(Arc::new(if parts.len() == 1 { parts.remove(0) } else { parts.concat() }));
+    }
+    Ok(Table { schema: Arc::new(schema), columns, rows: file.rows, large: None })
+}
+
+/// The schema of a large file, read a row group at a time.
+pub fn scan(path: &Path) -> Result<(Schema, usize), String> {
+    let file = outline(path)?;
+    let width = file.names.len();
+    let mut seen = vec![(0, true); width];
+    for g in 0..file.groups {
+        let jobs: Vec<_> = (0..width).map(|c| (g, c)).collect();
+        for (all, part) in seen.iter_mut().zip(read_parts(path, &file.kinds, &jobs)?) {
+            *all = (all.0 + part.missing, all.1 && part.only_dates);
+        }
+    }
+    let field = |((name, kind), (missing, only_dates)): ((String, Kind), (usize, bool))| Field {
+        name,
+        ty: Ty { base: base_of(kind, only_dates), maybe: missing > 0 },
+        seen: Some((missing, file.rows)),
+    };
+    Ok((file.names.into_iter().zip(file.kinds).zip(seen).map(field).collect(), file.rows))
+}
+
+/// Calls `f` with the columns and rows of every row group until it returns
+/// false. Columns that are not needed are left empty.
+pub fn each_group(
+    path: &Path,
+    schema: &Schema,
+    needed: &[bool],
+    mut f: impl FnMut(Vec<Column>, usize) -> bool,
+) -> Result<(), String> {
+    let file = outline(path)?;
+    let metadata = reader(path)?;
+    let wanted: Vec<usize> = (0..schema.len()).filter(|c| needed[*c]).collect();
+    for g in 0..file.groups {
+        let jobs: Vec<_> = wanted.iter().map(|c| (g, *c)).collect();
+        let mut columns: Vec<Column> = vec![Default::default(); schema.len()];
+        for (c, part) in wanted.iter().zip(read_parts(path, &file.kinds, &jobs)?) {
+            columns[*c] = Arc::new(part.finish(file.kinds[*c], schema[*c].ty.base));
+        }
+        if !f(columns, metadata.metadata().row_group(g).num_rows() as usize) {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Rows in each row group of a file that is written.
+const GROUP: usize = 1 << 20;
+
+pub struct Writer {
+    file: SerializedFileWriter<File>,
+}
+
+impl Writer {
+    pub fn new(path: &Path, schema: &Schema) -> Result<Writer, String> {
+        let column = |f: &Field| {
+            let (physical, logical) = match f.ty.base {
+                Base::Int => (Physical::INT64, None),
+                Base::Float => (Physical::DOUBLE, None),
+                Base::Bool => (Physical::BOOLEAN, None),
+                Base::Str => (Physical::BYTE_ARRAY, Some(LogicalType::String)),
+                Base::Date => (Physical::INT32, Some(LogicalType::Date)),
+            };
+            let repetition = if f.ty.maybe { Repetition::OPTIONAL } else { Repetition::REQUIRED };
+            let node = Node::primitive_type_builder(&f.name, physical)
+                .with_logical_type(logical)
+                .with_repetition(repetition);
+            node.build().map(Arc::new)
+        };
+        let make = || {
+            let fields = schema.iter().map(column).collect::<Result<_, _>>()?;
+            let root = Node::group_type_builder("schema").with_fields(fields).build()?;
+            let properties = WriterProperties::builder()
+                .set_compression(Compression::SNAPPY)
+                .set_created_by(concat!("quartile version ", env!("CARGO_PKG_VERSION")).into())
+                .build();
+            SerializedFileWriter::new(File::create(path)?, Arc::new(root), Arc::new(properties))
+        };
+        Ok(Writer { file: make().map_err(|e: ParquetError| e.to_string())? })
+    }
+
+    pub fn add(&mut self, table: &Table) -> Result<(), String> {
+        self.groups(table).map_err(|e| e.to_string())
+    }
+
+    fn groups(&mut self, table: &Table) -> Result<(), ParquetError> {
+        for start in (0..table.rows).step_by(GROUP) {
+            let rows = start..table.rows.min(start + GROUP);
+            let mut group = self.file.next_row_group()?;
+            for (field, values) in table.schema.iter().zip(&table.columns) {
+                let (base, values) = (field.ty.base, &values[rows.clone()]);
+                let levels: Option<Vec<i16>> = field
+                    .ty
+                    .maybe
+                    .then(|| values.iter().map(|v| !base.is_missing(*v) as i16).collect());
+                let levels = levels.as_deref();
+                let there = values.iter().copied().filter(|v| !base.is_missing(*v));
+                let mut column = group.next_column()?.unwrap();
+                match base {
+                    Base::Int => {
+                        let v: Vec<i64> = there.collect();
+                        column.typed::<Int64Type>().write_batch(&v, levels, None)?
+                    }
+                    Base::Float => {
+                        let v: Vec<f64> = there.map(|v| f64::from_bits(v as u64)).collect();
+                        column.typed::<DoubleType>().write_batch(&v, levels, None)?
+                    }
+                    Base::Bool => {
+                        let v: Vec<bool> = there.map(|v| v != 0).collect();
+                        column.typed::<BoolType>().write_batch(&v, levels, None)?
+                    }
+                    Base::Date => {
+                        let v: Vec<i32> = there.map(|v| v as i32).collect();
+                        column.typed::<Int32Type>().write_batch(&v, levels, None)?
+                    }
+                    Base::Str => {
+                        let v: Vec<ByteArray> = there.map(|v| text::get(v).into()).collect();
+                        column.typed::<ByteArrayType>().write_batch(&v, levels, None)?
+                    }
+                };
+                column.close()?;
+            }
+            group.close()?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Result<(), String> {
+        self.file.close().map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
+pub fn write(table: &Table, path: &Path) -> Result<(), String> {
+    // A script can save to the file that it reads.
+    let unfinished = unfinished(path);
+    let mut out = Writer::new(&unfinished, &table.schema)?;
+    out.add(table)?;
+    out.finish()?;
+    std::fs::rename(&unfinished, path).map_err(|e| e.to_string())
+}
+
+pub fn unfinished(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".unfinished");
+    name.into()
+}

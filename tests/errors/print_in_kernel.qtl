@@ -1,0 +1,6 @@
+fn loud(x: str) -> str {
+    print(x)
+    x
+}
+fn wrap(x: str) -> str { loud(x) }
+load "../data/people.csv" |> derive y = wrap(name) |> show

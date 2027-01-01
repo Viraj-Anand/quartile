@@ -1,0 +1,17 @@
+let orders = load "../../examples/orders.csv"
+let visitors = load "../data/visitors.csv"
+
+orders |> group city { income = sum(price) } |> sort -income |> bars income by city
+visitors |> histogram seconds
+visitors |> histogram pages
+visitors |> plot seconds by pages
+
+let days = visitors |> derive day = @2026-01-05 + visitor * 5, change = seconds - 80
+days |> plot seconds by day
+days |> take 6 |> bars change by day
+
+# One row, equal values, and tiny and large numbers.
+table { x = [3], y = [0.0] } |> plot y by x
+table { x = ["a", "b"], y = [0, 0] } |> bars y by x
+table { x = [0.00001, 0.00002, 0.00005] } |> histogram x
+table { x = [1, 2, 3], y = [1000000, 2500000, 9000000] } |> plot y by x

@@ -1,0 +1,123 @@
+//! Splitting work on rows between cores.
+use std::ops::Range;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+/// Below this many rows per core, starting a thread costs more than it saves.
+const MIN_ROWS: usize = 32 * 1024;
+
+pub fn cores() -> usize {
+    static CORES: OnceLock<usize> = OnceLock::new();
+    *CORES.get_or_init(|| {
+        std::env::var("QUARTILE_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n| *n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    })
+}
+
+pub fn parts(rows: usize) -> usize {
+    (rows / MIN_ROWS).clamp(1, cores())
+}
+
+/// Runs `f` on `parts` even ranges of `0..rows` and returns the results in order.
+pub fn map<T: Send>(rows: usize, parts: usize, f: impl Fn(Range<usize>) -> T + Sync) -> Vec<T> {
+    if parts <= 1 {
+        return vec![f(0..rows)];
+    }
+    each((0..parts).map(|i| rows * i / parts..rows * (i + 1) / parts).collect(), f)
+}
+
+/// Runs `f` on every item, each on its own thread if there are several, and returns the results in order.
+pub fn each<I: Send, T: Send>(items: Vec<I>, f: impl Fn(I) -> T + Sync) -> Vec<T> {
+    if items.len() == 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let f = &f;
+    std::thread::scope(|scope| {
+        let threads: Vec<_> = items.into_iter().map(|i| scope.spawn(move || f(i))).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    })
+}
+
+/// Runs `f` on every number below `count`. Cores that are done take the next one, so uneven items are fine.
+pub fn queue(count: usize, parts: usize, f: impl Fn(usize) + Sync) {
+    let next = AtomicUsize::new(0);
+    let work = |_| {
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= count {
+                return;
+            }
+            f(i);
+        }
+    };
+    each((0..parts.clamp(1, count.max(1))).collect(), work);
+}
+
+/// `f(row)` for every row.
+pub fn fill<T: Copy + Send>(rows: usize, f: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let mut out = Buffer::new(rows);
+    let cells = out.cells();
+    map(rows, parts(rows), |range| {
+        // SAFETY: the ranges do not overlap, and cover all rows.
+        range.for_each(|row| unsafe { cells.set(row, f(row)) })
+    });
+    unsafe { out.done() }
+}
+
+/// Room for values that several threads write.
+pub struct Buffer<T> {
+    room: Vec<T>,
+    len: usize,
+}
+
+impl<T: Copy> Buffer<T> {
+    pub fn new(len: usize) -> Self {
+        Buffer { room: Vec::with_capacity(len), len }
+    }
+
+    pub fn cells(&mut self) -> Cells<T> {
+        Cells(self.room.as_mut_ptr())
+    }
+
+    /// # Safety
+    /// Every place must have been set.
+    pub unsafe fn done(mut self) -> Vec<T> {
+        unsafe { self.room.set_len(self.len) };
+        self.room
+    }
+}
+
+/// The places of a buffer or slice, for writing from several threads.
+pub struct Cells<T>(*mut T);
+
+unsafe impl<T: Send> Sync for Cells<T> {}
+
+impl<T: Copy> Cells<T> {
+    pub fn of(slice: &mut [T]) -> Self {
+        Cells(slice.as_mut_ptr())
+    }
+
+    /// # Safety
+    /// `i` must be inside, and no other thread may use the same place.
+    #[inline(always)]
+    pub unsafe fn set(&self, i: usize, value: T) {
+        unsafe { self.0.add(i).write(value) }
+    }
+
+    /// # Safety
+    /// As for `set`; the place must have been set.
+    #[inline(always)]
+    pub unsafe fn get(&self, i: usize) -> T {
+        unsafe { self.0.add(i).read() }
+    }
+
+    /// # Safety
+    /// As for `set`, for the whole range.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn slice(&self, range: Range<usize>) -> &mut [T] {
+        unsafe { std::slice::from_raw_parts_mut(self.0.add(range.start), range.len()) }
+    }
+}

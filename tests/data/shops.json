@@ -1,0 +1,9 @@
+{
+  "status": "ok",
+  "tags": ["a", "b"],
+  "shops": [
+    {"name": "Oslo \"North\"", "opened": "2024-03-01", "place": {"lat": 59.9, "lon": 10}, "open": true, "days": ["mon", "tue"]},
+    {"name": "Lima \u00f1 \ud83d\ude00", "opened": null, "place": {"lat": -12, "lon": -77.5}, "sales": 3},
+    {"name": "caf\u00e9", "opened": "2025-11-30", "place": {"lat": 0.5, "lon": 1e1}, "open": false, "days": [], "sales": 12}
+  ]
+}
