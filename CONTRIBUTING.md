@@ -29,7 +29,7 @@ of two cores, and `finish`. `example` and `gives` are its test, too.
 
 ## Things waiting for someone
 
-Functions: `ends_with`, `repeat`, `sin`, `cos`, `tan`, `log2`, `clamp`, `sign`, `is_digit`, `title`,
+Functions: `ends_with`, `repeat`, `log2`, `clamp`, `sign`, `is_digit`, `title`,
 `pad_left`, and `year`, `month` and `day` of a date.
 
 Aggregates: `variance`, `product`, `first`, `last`, `mode`, `quantile`, `range`, `skewness`.
